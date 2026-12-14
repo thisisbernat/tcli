@@ -95,6 +95,14 @@ tcli create-meeting --subject "Release Review" --start 2026-12-15T10:00:00Z --en
 tcli transcript <meeting-chat-id>
 ```
 
+### Agent skill
+
+[`skills/tcli/SKILL.md`](skills/tcli/SKILL.md) teaches a coding agent to drive `tcli`: finding IDs, paging, error codes, and confirming before it sends anything. To use it with Claude Code, link it into your skills folder:
+
+```bash
+ln -s "$PWD/skills/tcli" ~/.claude/skills/tcli
+```
+
 ### Environment Variables
 
 - `TCLI_CONFIG_DIR`: Override config directory (default: `$XDG_CONFIG_HOME/tcli` or `~/.config/tcli`).
