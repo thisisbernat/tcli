@@ -1010,7 +1010,13 @@ export class ChatsClient {
       for (const member of members) {
         if (!member.display_name) continue;
         if (explicitNames.has(member.display_name.toLowerCase())) continue;
-        const escaped = member.display_name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        // Teams display names sometimes carry doubled spaces ("Jane  Doe"); match any run of
+        // whitespace so "@Jane Doe" as typed still resolves.
+        const escaped = member.display_name
+          .trim()
+          .split(/\s+/)
+          .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+          .join("\\s+");
         const re = new RegExp(`(^|[\\s([{"'<,:;])@(${escaped})(?![\\w])`, "i");
         const match = text.match(re);
         if (match?.[2]) {

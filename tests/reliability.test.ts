@@ -603,6 +603,26 @@ describe("ChatsClient recent paging, channel budgets, and mentions", () => {
     expect(res.html).toContain('itemid="0">Ada</span>');
   });
 
+  test("sendMessage auto-mentions a member whose display name has doubled spaces", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+    session.store.updateAccount({ userId: "me-1", displayName: "Me" });
+
+    const client = new ChatsClient(session);
+    client.getChatAggregatorInfo = async () => ({
+      members: [{ user_id: "jane-1", display_name: "Jane  Doe" }],
+    });
+    const res = await client.sendMessage({
+      conversationId: "19:abc@unq.gbl.spaces",
+      text: "Thanks @Jane Doe!",
+      dryRun: true,
+    });
+
+    expect(res.mentions).toEqual([{ user_id: "jane-1", name: "Jane Doe" }]);
+    expect(res.html).toContain('itemid="0">Jane Doe</span>');
+  });
+
   test("recentMessages throws when all conversation retrievals fail", async () => {
     const dir = makeTempDir();
     const session = new TeamsSession({ configDir: dir });

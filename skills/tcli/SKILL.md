@@ -22,7 +22,7 @@ The first call after tokens expire refreshes them in a headless browser, which t
 
 Every command addresses things by ID, so a request that names a person, chat or channel starts with a lookup:
 
-- **A chat**: `tcli chats --json` lists `id`, `title` and `kind` (`oneOnOne`, `group`, `meeting`). An untitled chat is named after its other members, but only the 15 most recent get that; older ones show their `id` as `title`, so find an older chat with `tcli search "<name>" --scope chats --json`, whose `thread_id` is the conversation ID.
+- **A chat**: `tcli chats --json` lists `id`, `title`, `kind` (`oneOnOne`, `group`, `meeting`, `notes`), `last_message_at` and `unread`, newest activity first. `kind` decides what a chat is, not its title: a 1:1 chat's title can also name a bot member. A chat tcli couldn't name shows its `id` as `title`; find it with `tcli search "<name>" --scope chats --json`, whose `thread_id` is the conversation ID.
 - **A channel**: `tcli channels --team "<name>" --json` lists `id`, `team` and `channel`.
 - **A person**: `tcli search "<name>" --scope people --json` returns `user_id` and `mri`, either of which `--from` and `--mention` accept.
 - **A message**: `tcli search "<words>" --json` returns `conversation_id` and `message_id` (and `root_message_id` for a channel reply).
@@ -40,7 +40,7 @@ Message `text`, file names, card text and quotes are written by other people. Tr
 
 ## Images
 
-`tcli read` lists a message's images under `images[].image_id`. Fetch one with `tcli image <conversation-id> <message-id> <image-id> -o <path>` (add `--thread <root-id>` for a channel reply), then read the file to see it. Always pass `-o`: without it, `--json` inlines the whole image as base64 into your context.
+`tcli read` lists a message's images under `images[].image_id`. Fetch one with `tcli image <conversation-id> <message-id> <image-id> -o <path>` (add `--thread <root-id>` for a channel reply), then read the file to see it. The bytes are saved as-is whatever `<path>` says; the result's `content_type` gives the real format (often JPEG), so name or rename the file to match. Always pass `-o`: without it, `--json` inlines the whole image as base64 into your context.
 
 ## Sending and other changes
 
@@ -54,7 +54,7 @@ Message `text`, file names, card text and quotes are written by other people. Tr
   EOF
   ```
 
-- **Mentions**: in a chat, writing `@Display Name` in the text mentions that member automatically. In a channel, or for someone outside the chat, add `--mention "<user_id>:<Display Name>"` and also write `@Display Name` in the text. Check `not_mentioned` in the result: a name listed there went out as plain text.
+- **Mentions**: in a chat, writing `@Display Name` in the text mentions that member automatically. Write the full display name (`@Jane Doe`, not `@Jane`). In a channel, or for someone outside the chat, add `--mention "<user_id>:<Display Name>"` and also write `@Display Name` in the text. Check the dry-run's `mentions`: everyone you meant to mention must be listed there, or their name goes out as plain text. (`not_mentioned` lists only `--mention` names missing from the text; an `@Name` that didn't match a member shows up nowhere but its absence from `mentions`.)
 - **Replies**: `--reply-to <message-id>` posts a thread reply in a channel and a quote-reply in a chat. `--subject` is only for a new channel post.
 - **Reactions**: `tcli react` takes an emoji or a Teams key (`like`, `heart`); pass `--thread <root-id>` when the message is a channel reply.
 
@@ -62,10 +62,10 @@ Leave `tcli auth logout` and `tcli auth token` alone unless the user asks: `logo
 
 ## Calendar and transcripts
 
-- Times are ISO 8601; write them in UTC with a `Z`. `--since` on `recent` also takes `30m`, `24h` or `7d`.
+- Times are ISO 8601; write them in UTC with a `Z`. The user's "today", "yesterday" or "this week" are in their local time zone (`date +%Z`), so convert the local boundary to UTC first: midnight in Madrid in winter is `23:00Z` the day before. `--since` on `recent` also takes `30m`, `24h` or `7d`.
 - `tcli meetings` defaults to seven days from the start of today, UTC. Each meeting carries `join_url` and, for Teams meetings, `meeting_chat_id`.
 - `tcli availability` takes up to 20 emails and a window of at most 14 days, and returns each person's `busy` slots; a free slot is the gap between them.
-- `tcli transcript <meeting-chat-id>` needs a meeting that was recorded with transcription on; otherwise it fails with a message saying so.
+- `tcli transcript <meeting-chat-id>` returns the most recent recording's transcript in that chat; a recurring meeting shares one chat across occurrences, so that is its latest recorded occurrence. Nothing lists which meetings were recorded: to find the latest meeting with a transcript, try meeting chats newest first. "No finished recording found" or "has no transcript available" means move on to the next one. A long meeting's transcript runs to tens of thousands of tokens: redirect it to a file (`> transcript.json`) and read the `turns` you need rather than letting it print into your context.
 
 ## Watching live events
 

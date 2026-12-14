@@ -311,6 +311,7 @@ export class TeamsSession {
     try {
       const deadline = Date.now() + 35_000;
       let lastResult: MsalAcquireResult | null = null;
+      let lastError: unknown = null;
       let openedNewTab = false;
 
       while (Date.now() < deadline) {
@@ -337,14 +338,24 @@ export class TeamsSession {
 
         const cdp = await CdpConnection.connect(tab.webSocketDebuggerUrl);
         try {
-          const result = await cdp.evaluate<MsalAcquireResult>(
-            buildMsalAcquireExpression({
-              scopes,
-              marginMs: REFRESH_MARGIN_MS,
-              forceRefresh,
-              tenant: this.tenant,
-            }),
-          );
+          let result: MsalAcquireResult;
+          try {
+            result = await cdp.evaluate<MsalAcquireResult>(
+              buildMsalAcquireExpression({
+                scopes,
+                marginMs: REFRESH_MARGIN_MS,
+                forceRefresh,
+                tenant: this.tenant,
+              }),
+            );
+          } catch (err) {
+            // The tab can still be mid-redirect or on an interstitial document where
+            // localStorage is denied; keep polling until the deadline like login does.
+            lastError = err;
+            this.log(`refresh poll error at ${tab.url}: ${String(err)}`);
+            await Bun.sleep(1000);
+            continue;
+          }
           lastResult = result;
 
           const firstWanted = result.results[0];
@@ -367,7 +378,9 @@ export class TeamsSession {
 
       if (lastResult) return lastResult;
       throw new AuthRequiredError(
-        "Timed out waiting for Teams MSAL tokens in headless browser. Run `tcli auth login`.",
+        "Timed out waiting for Teams MSAL tokens in headless browser" +
+          (lastError ? ` (${lastError instanceof Error ? lastError.message : String(lastError)})` : "") +
+          ". Run `tcli auth login`.",
       );
     } finally {
       if (managed) {
