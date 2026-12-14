@@ -22,13 +22,13 @@ export function unescapeHtml(input: string): string {
     .replaceAll("&quot;", '"')
     .replaceAll("&apos;", "'")
     .replaceAll("&#39;", "'")
-    .replaceAll(/&#(\d+);/g, (_, num) => {
+    .replaceAll(/&#(\d+);/g, (match, num) => {
       const code = Number.parseInt(num, 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+      return isValidCodePoint(code) ? String.fromCodePoint(code) : match;
     })
-    .replaceAll(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+    .replaceAll(/&#x([0-9a-fA-F]+);/g, (match, hex) => {
       const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+      return isValidCodePoint(code) ? String.fromCodePoint(code) : match;
     })
     .replaceAll("&amp;", "&");
 }
@@ -153,35 +153,81 @@ export function markdownToTeamsHtml(markdown: string): string {
 }
 
 /**
- * Replaces `@Name` occurrences in HTML (outside tags and `<code>`/`<a>` blocks)
+ * Replaces `@Name` occurrences in HTML (outside tags and `<code>`/`<pre>`/`<a>` blocks)
  * with Teams mention spans, matching the exact format expected by chatsvc.
  */
 export function applyChatsvcMentions(
   html: string,
   mentions: OutgoingMention[],
-): { html: string; propertiesMentions: string } {
+): {
+  html: string;
+  propertiesMentions: string;
+  matched: OutgoingMention[];
+  notMentioned: string[];
+} {
   if (mentions.length === 0) {
-    return { html, propertiesMentions: "[]" };
+    return { html, propertiesMentions: "[]", matched: [], notMentioned: [] };
   }
 
   let updated = html;
+  const matched: OutgoingMention[] = [];
+  const notMentioned: string[] = [];
+
   for (const m of mentions) {
     const escapedName = escapeHtml(m.name);
     const pattern = new RegExp(`@${escapeRegex(escapedName)}(?![\\w])`);
-    const span = `<span itemscope="" itemtype="${MENTION_ITEMTYPE}" itemid="${m.id}">${escapedName}</span>`;
-    // Replace only in text nodes outside HTML tags
+    const itemId = matched.length;
+    const span = `<span itemscope="" itemtype="${MENTION_ITEMTYPE}" itemid="${itemId}">${escapedName}</span>`;
+
+    // Replace only in text nodes outside HTML tags and excluded elements (code/pre/a/existing mentions)
     let replaced = false;
+    let excludedDepth = 0;
+    let mentionSpanDepth = 0;
+
     updated = updated.replace(/(<[^>]+>)|([^<]+)/g, (match, tag, textNode) => {
-      if (tag || replaced || !textNode) return match;
+      if (tag) {
+        const tagMatch = /^<\s*(\/?)\s*([a-z0-9]+)/i.exec(tag);
+        if (tagMatch) {
+          const isClosing = tagMatch[1] === "/";
+          const tagName = tagMatch[2]!.toLowerCase();
+          const isSelfClosing = /\/\s*>$/.test(tag);
+          if (tagName === "code" || tagName === "pre" || tagName === "a") {
+            if (isClosing) {
+              excludedDepth = Math.max(0, excludedDepth - 1);
+            } else if (!isSelfClosing) {
+              excludedDepth++;
+            }
+          } else if (tagName === "span") {
+            if (isClosing) {
+              if (mentionSpanDepth > 0) mentionSpanDepth--;
+            } else if (!isSelfClosing) {
+              if (mentionSpanDepth > 0 || tag.includes(MENTION_ITEMTYPE)) {
+                mentionSpanDepth++;
+              }
+            }
+          }
+        }
+        return match;
+      }
+
+      if (replaced || !textNode || excludedDepth > 0 || mentionSpanDepth > 0) {
+        return match;
+      }
       if (pattern.test(textNode)) {
         replaced = true;
         return textNode.replace(pattern, span);
       }
       return textNode;
     });
+
+    if (replaced) {
+      matched.push({ ...m, id: itemId });
+    } else {
+      notMentioned.push(m.name);
+    }
   }
 
-  const entries = mentions.map((m) => ({
+  const entries = matched.map((m) => ({
     "@type": MENTION_ITEMTYPE,
     itemid: String(m.id),
     mri: m.userId.includes(":") ? m.userId : `8:orgid:${m.userId}`,
@@ -189,7 +235,21 @@ export function applyChatsvcMentions(
     displayName: m.name,
   }));
 
-  return { html: updated, propertiesMentions: JSON.stringify(entries) };
+  return {
+    html: updated,
+    propertiesMentions: JSON.stringify(entries),
+    matched,
+    notMentioned,
+  };
+}
+
+function isValidCodePoint(code: number): boolean {
+  return (
+    Number.isInteger(code) &&
+    code >= 0 &&
+    code <= 0x10ffff &&
+    (code < 0xd800 || code > 0xdfff)
+  );
 }
 
 function escapeRegex(text: string): string {

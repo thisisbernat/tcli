@@ -95,15 +95,7 @@ export function newClientMessageId(): string {
   return `${first}${second}`.slice(0, 19);
 }
 
-/**
- * Safely rewrites a chatsvc `backwardLink` onto the canonical proxy base URL,
- * preventing token exfiltration or path traversal.
- */
-export function safeOlderPageUrl(
-  conversationsBaseUrl: string,
-  conversationId: string,
-  link: string,
-): string | null {
+function parseSafeChatsvcTail(link: string): { tail: string[]; query: string } | null {
   if (/[\s\\\x00-\x1f]/.test(link)) return null;
   let parsed: URL;
   try {
@@ -143,7 +135,52 @@ export function safeOlderPageUrl(
       tail = segments.slice(1);
     }
   }
-  if (!tail || tail.length !== 5) return null;
+  if (!tail) return null;
+
+  let query = parsed.search.replace(/^\?/, "");
+  const hasView = query
+    .split("&")
+    .some((pair) => pair.split("=")[0]?.toLowerCase() === "view");
+  if (!hasView) {
+    query = query ? `${query}&${VIEW}` : VIEW;
+  }
+  return { tail, query };
+}
+
+/**
+ * Safely rewrites a chatsvc conversations-list `backwardLink` onto the canonical proxy base URL.
+ */
+export function safeConversationsPageUrl(
+  conversationsBaseUrl: string,
+  link: string,
+): string | null {
+  const parsed = parseSafeChatsvcTail(link);
+  if (!parsed) return null;
+  const { tail, query } = parsed;
+  if (
+    tail.length !== 3 ||
+    tail[0] !== "users" ||
+    tail[1]!.toLowerCase() !== "me" ||
+    tail[2] !== "conversations"
+  ) {
+    return null;
+  }
+  return `${conversationsBaseUrl}?${query}`;
+}
+
+/**
+ * Safely rewrites a chatsvc `backwardLink` onto the canonical proxy base URL,
+ * preventing token exfiltration or path traversal.
+ */
+export function safeOlderPageUrl(
+  conversationsBaseUrl: string,
+  conversationId: string,
+  link: string,
+): string | null {
+  const parsed = parseSafeChatsvcTail(link);
+  if (!parsed) return null;
+  const { tail, query } = parsed;
+  if (tail.length !== 5) return null;
   if (
     tail[0] !== "users" ||
     tail[1]!.toLowerCase() !== "me" ||
@@ -160,13 +197,6 @@ export function safeOlderPageUrl(
   }
   if (named !== conversationId) return null;
 
-  let query = parsed.search.replace(/^\?/, "");
-  const hasView = query
-    .split("&")
-    .some((pair) => pair.split("=")[0]?.toLowerCase() === "view");
-  if (!hasView) {
-    query = query ? `${query}&${VIEW}` : VIEW;
-  }
   return `${conversationsBaseUrl}/${encodeComponent(conversationId)}/messages?${query}`;
 }
 
@@ -264,12 +294,20 @@ export class ChatsClient {
   }
 
   async listChats(opts: { limit?: number; unreadOnly?: boolean } = {}): Promise<ChatSummary[]> {
+    const { chats } = await this.listConversationsInternal(opts);
+    return chats;
+  }
+
+  private async listConversationsInternal(
+    opts: { limit?: number; unreadOnly?: boolean } = {},
+  ): Promise<{ chats: ChatSummary[]; channelActivityMs: Map<string, number> }> {
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
     const baseUrl = await this.conversationsBaseUrl();
     const myAccount = this.session.store.getAccount();
     const myUserId = myAccount.userId;
 
     const chats: ChatSummary[] = [];
+    const channelActivityMs = new Map<string, number>();
     let url: string | null = `${baseUrl}?${VIEW}&pageSize=${Math.min(Math.max(limit * 2, 50), 200)}`;
     let pages = 0;
 
@@ -283,22 +321,27 @@ export class ChatsClient {
 
       const list = res.body?.conversations ?? [];
       for (const conv of list) {
-        if (chats.length >= limit) break;
-        const kind = classifyChat(conv);
-        if (!kind) continue;
-
-        const id = conv.id!;
-        const tp = (conv.threadProperties ?? {}) as Record<string, unknown>;
+        const id = conv.id ?? "";
         const props = (conv.properties ?? {}) as Record<string, unknown>;
-        if (props.isemptyconversation === "True" || props.isHidden === "true") continue;
-
         const lastMsg = conv.lastMessage;
         const lastMsgTime =
           lastMsg?.originalarrivaltime ||
           lastMsg?.composetime ||
           (typeof props.lastimreceivedtime === "string" ? props.lastimreceivedtime : undefined);
-
         const lastMsgMs = lastMsgTime ? Date.parse(lastMsgTime) : 0;
+
+        if (id && isChannelId(id) && Number.isFinite(lastMsgMs) && lastMsgMs > 0) {
+          const prev = channelActivityMs.get(id) ?? 0;
+          if (lastMsgMs > prev) channelActivityMs.set(id, lastMsgMs);
+        }
+
+        if (chats.length >= limit) continue;
+        const kind = classifyChat(conv);
+        if (!kind) continue;
+
+        const tp = (conv.threadProperties ?? {}) as Record<string, unknown>;
+        if (props.isemptyconversation === "True" || props.isHidden === "true") continue;
+
         const readHorizonMs = parseConsumptionHorizonMs(props);
         const lastSenderId = extractUserIdFromMri(lastMsg?.from);
         const isFromMe = Boolean(
@@ -342,7 +385,8 @@ export class ChatsClient {
       }
 
       const next = res.body?._metadata?.backwardLink;
-      url = next && next !== currentUrl && list.length > 0 ? next : null;
+      const safeNext = next ? safeConversationsPageUrl(baseUrl, next) : null;
+      url = safeNext && safeNext !== currentUrl && list.length > 0 ? safeNext : null;
     }
 
     // Best-effort resolve missing 1:1 titles via CSA chat aggregator (bounded to top 15 unnamed chats)
@@ -374,7 +418,7 @@ export class ChatsClient {
       return tb - ta;
     });
 
-    return chats.slice(0, limit);
+    return { chats: chats.slice(0, limit), channelActivityMs };
   }
 
   async getChatAggregatorInfo(
@@ -446,7 +490,10 @@ export class ChatsClient {
     limit?: number;
     beforeMessageId?: string;
     threadRootId?: string;
-  }): Promise<{ conversation_id: string; messages: MessageView[] }> {
+    sinceMs?: number;
+    beforeTimeMs?: number;
+    beforeCursorMessageId?: string;
+  }): Promise<{ conversation_id: string; messages: MessageView[]; truncated?: boolean }> {
     const limit = Math.max(1, Math.min(opts.limit ?? 30, 200));
     const baseUrl = await this.conversationsBaseUrl();
     const myUserId = this.session.store.getAccount().userId;
@@ -468,7 +515,8 @@ export class ChatsClient {
     }
 
     let pages = 0;
-    const maxPages = opts.beforeMessageId ? 15 : 5;
+    const maxPages = opts.beforeMessageId || opts.beforeTimeMs !== undefined ? 15 : 5;
+    let truncated = false;
 
     while (url && pages < maxPages) {
       pages++;
@@ -478,21 +526,41 @@ export class ChatsClient {
       }>(url, SCOPES.ic3);
 
       const pageMsgs = dedupeNewestVersions(res.body?.messages ?? []);
+      let oldestPageMs = Number.POSITIVE_INFINITY;
+
       for (const m of pageMsgs) {
         const id = m.id !== undefined ? String(m.id) : "";
         if (!id || seenIds.has(id)) continue;
         seenIds.add(id);
 
+        const rawTimeStr = m.originalarrivaltime || m.composetime;
+        const msgMs = rawTimeStr ? Date.parse(rawTimeStr) : Number(id);
+        if (Number.isFinite(msgMs) && msgMs > 0) {
+          oldestPageMs = Math.min(oldestPageMs, msgMs);
+        }
+
         if (opts.beforeMessageId && id === opts.beforeMessageId) {
-          const ts = m.originalarrivaltime ? Date.parse(m.originalarrivaltime) : Number(id);
-          if (Number.isFinite(ts)) beforeCutoffMs = ts;
+          if (Number.isFinite(msgMs)) beforeCutoffMs = msgMs;
           continue;
         }
         if (!isDisplayableMessage(m)) continue;
 
         if (opts.beforeMessageId && beforeCutoffMs !== null) {
-          const msgTs = Number(id) || (m.originalarrivaltime ? Date.parse(m.originalarrivaltime) : 0);
+          const msgTs = Number(id) || (Number.isFinite(msgMs) ? msgMs : 0);
           if (msgTs >= beforeCutoffMs) continue;
+        }
+        if (opts.sinceMs !== undefined && Number.isFinite(msgMs) && msgMs < opts.sinceMs) {
+          continue;
+        }
+        if (opts.beforeTimeMs !== undefined && Number.isFinite(msgMs)) {
+          if (msgMs > opts.beforeTimeMs) continue;
+          if (
+            msgMs === opts.beforeTimeMs &&
+            opts.beforeCursorMessageId &&
+            id.localeCompare(opts.beforeCursorMessageId) >= 0
+          ) {
+            continue;
+          }
         }
         collected.push(m);
       }
@@ -500,11 +568,18 @@ export class ChatsClient {
       if (collected.length >= limit && (!opts.beforeMessageId || beforeCutoffMs !== null)) {
         break;
       }
+      if (opts.sinceMs !== undefined && oldestPageMs < opts.sinceMs) {
+        break;
+      }
 
       const backward = res.body?._metadata?.backwardLink;
       if (!backward) break;
       const next = safeOlderPageUrl(baseUrl, targetConversation, backward);
       if (!next || next === url) break;
+      if (pages >= maxPages) {
+        truncated = true;
+        break;
+      }
       url = next;
     }
 
@@ -517,6 +592,7 @@ export class ChatsClient {
     return {
       conversation_id: opts.conversationId,
       messages: trimmed,
+      ...(truncated ? { truncated: true } : {}),
     };
   }
 
@@ -526,7 +602,11 @@ export class ChatsClient {
     unreadOnly?: boolean;
     kinds?: Array<"chat" | "channel" | "meeting">;
     cursor?: string;
-  } = {}): Promise<{ messages: RecentMessageItem[]; next_cursor: string | null }> {
+  } = {}): Promise<{
+    messages: RecentMessageItem[];
+    next_cursor: string | null;
+    truncated?: boolean;
+  }> {
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
     const cursorData = opts.cursor ? decodeRecentCursor(opts.cursor) : null;
     const since = cursorData
@@ -541,24 +621,44 @@ export class ChatsClient {
       isChannel: boolean;
     }
 
-    const candidates: Candidate[] = [];
+    const MAX_CHAT_CANDIDATES = 25;
+    const MAX_CHANNEL_CANDIDATES = 25;
 
-    if (wanted.has("chat") || wanted.has("meeting")) {
-      const chats = await this.listChats({ limit: 80, unreadOnly: opts.unreadOnly });
-      for (const chat of chats) {
-        const k: "chat" | "meeting" = chat.kind === "meeting" ? "meeting" : "chat";
-        if (!wanted.has(k)) continue;
-        if (chat.last_message_at && Date.parse(chat.last_message_at) < since.getTime()) {
-          continue;
+    const chatCandidates: Candidate[] = [];
+    const channelCandidates: Candidate[] = [];
+    let channelActivityMs = new Map<string, number>();
+
+    if (wanted.has("chat") || wanted.has("meeting") || wanted.has("channel")) {
+      const { chats, channelActivityMs: activity } = await this.listConversationsInternal({
+        limit: 80,
+        unreadOnly: opts.unreadOnly,
+      });
+      channelActivityMs = activity;
+
+      if (wanted.has("chat") || wanted.has("meeting")) {
+        for (const chat of chats) {
+          if (chatCandidates.length >= MAX_CHAT_CANDIDATES) break;
+          const k: "chat" | "meeting" = chat.kind === "meeting" ? "meeting" : "chat";
+          if (!wanted.has(k)) continue;
+          if (chat.last_message_at && Date.parse(chat.last_message_at) < since.getTime()) {
+            continue;
+          }
+          chatCandidates.push({ id: chat.id, title: chat.title, kind: k, isChannel: false });
         }
-        candidates.push({ id: chat.id, title: chat.title, kind: k, isChannel: false });
       }
     }
 
     if (wanted.has("channel")) {
       const channels = await this.listChannels();
-      for (const ch of channels.slice(0, 25)) {
-        candidates.push({
+      const sortedChannels = [...channels]
+        .filter((ch) => {
+          const lastMs = channelActivityMs.get(ch.id);
+          return lastMs === undefined || lastMs >= since.getTime();
+        })
+        .sort((a, b) => (channelActivityMs.get(b.id) ?? 0) - (channelActivityMs.get(a.id) ?? 0));
+
+      for (const ch of sortedChannels.slice(0, MAX_CHANNEL_CANDIDATES)) {
+        channelCandidates.push({
           id: ch.id,
           title: `${ch.team} / ${ch.channel}`,
           kind: "channel",
@@ -567,27 +667,38 @@ export class ChatsClient {
       }
     }
 
-    // Fetch newest messages from top active candidates with bounded concurrency
-    const limitedCandidates = candidates.slice(0, 25);
+    // Separate budgets ensure active chats never starve channels.
+    const candidates = [...chatCandidates, ...channelCandidates];
+    const perConversationLimit = Math.min(limit + 1, 200);
     const allItems: RecentMessageItem[] = [];
+    let truncated = false;
     const concurrency = 5;
 
-    for (let i = 0; i < limitedCandidates.length; i += concurrency) {
-      const slice = limitedCandidates.slice(i, i + concurrency);
+    for (let i = 0; i < candidates.length; i += concurrency) {
+      const slice = candidates.slice(i, i + concurrency);
       const batch = await Promise.all(
         slice.map(async (c) => {
           try {
-            const { messages } = await this.readMessages({
+            const { messages, truncated: convTruncated } = await this.readMessages({
               conversationId: c.id,
-              limit: 25,
+              limit: perConversationLimit,
+              sinceMs: since.getTime(),
+              beforeTimeMs: cursorData?.timeMs,
+              beforeCursorMessageId: cursorData?.messageId,
             });
+            if (convTruncated) truncated = true;
             return messages
               .filter((m) => {
                 const ms = Date.parse(m.time);
                 if (ms < since.getTime()) return false;
                 if (cursorData) {
                   if (ms > cursorData.timeMs) return false;
-                  if (ms === cursorData.timeMs && m.message_id >= cursorData.messageId) return false;
+                  if (
+                    ms === cursorData.timeMs &&
+                    m.message_id.localeCompare(cursorData.messageId) >= 0
+                  ) {
+                    return false;
+                  }
                 }
                 return true;
               })
@@ -625,7 +736,11 @@ export class ChatsClient {
           })
         : null;
 
-    return { messages: page, next_cursor: nextCursor };
+    return {
+      messages: page,
+      next_cursor: nextCursor,
+      ...(truncated ? { truncated: true } : {}),
+    };
   }
 
   async sendMessage(opts: SendMessageOptions): Promise<SendMessageResult> {
@@ -648,7 +763,6 @@ export class ChatsClient {
       userId: m.userId,
       name: m.name,
     }));
-    const notMentioned: string[] = [];
 
     // Auto-detect @DisplayName against chat members if `@` appears in text
     if (text.includes("@")) {
@@ -680,10 +794,12 @@ export class ChatsClient {
     }
 
     let html = markdownToTeamsHtml(text);
-    const { html: mentionedHtml, propertiesMentions } = applyChatsvcMentions(
-      html,
-      resolvedMentions,
-    );
+    const {
+      html: mentionedHtml,
+      propertiesMentions,
+      matched: appliedMentions,
+      notMentioned,
+    } = applyChatsvcMentions(html, resolvedMentions);
     html = mentionedHtml;
 
     // Optional chat quote-reply when replying inside a non-channel chat
@@ -757,7 +873,7 @@ export class ChatsClient {
         conversation_id: targetConversation,
         dry_run: true,
         html: fullContent,
-        mentions: resolvedMentions.map((m) => ({ user_id: m.userId, name: m.name })),
+        mentions: appliedMentions.map((m) => ({ user_id: m.userId, name: m.name })),
         ...(notMentioned.length > 0 ? { not_mentioned: notMentioned } : {}),
         images_uploaded: 0,
       };
@@ -788,7 +904,7 @@ export class ChatsClient {
     return {
       conversation_id: targetConversation,
       ...(messageId ? { message_id: messageId } : {}),
-      mentions: resolvedMentions.map((m) => ({ user_id: m.userId, name: m.name })),
+      mentions: appliedMentions.map((m) => ({ user_id: m.userId, name: m.name })),
       ...(notMentioned.length > 0 ? { not_mentioned: notMentioned } : {}),
       images_uploaded: amsRefs.length,
     };

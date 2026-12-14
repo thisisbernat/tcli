@@ -46,7 +46,7 @@ Every command supports `--json` for scripts and coding agents, plus `--tenant <i
 tcli auth login                       # Sign in via browser window
 tcli auth status                      # Check session & token cache health
 tcli auth token [graph|ic3|csa|spaces|calendar|substrate|presence]
-tcli auth logout [--purge-profile]    # Clear cached tokens (or full profile)
+tcli auth logout [--keep-profile]     # Sign out (clear tokens & browser profile)
 tcli me                               # Show current user
 ```
 

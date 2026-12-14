@@ -1,13 +1,25 @@
 import { describe, expect, test } from "bun:test";
 import { parseCalendarEvents, parseSchedules } from "../src/api/calendar";
-import { safeOlderPageUrl } from "../src/api/chats";
+import { safeConversationsPageUrl, safeOlderPageUrl } from "../src/api/chats";
 import { emojiForReactionKey, reactionKeyForInput } from "../src/api/emotions";
-import { applyChatsvcMentions, htmlToReadableText, markdownToTeamsHtml } from "../src/api/markdown";
+import {
+  applyChatsvcMentions,
+  htmlToReadableText,
+  markdownToTeamsHtml,
+  unescapeHtml,
+} from "../src/api/markdown";
 import { parseChatsvcMessage } from "../src/api/message-parser";
 import { isValidTrouterHost, parseTrouterFrame } from "../src/api/realtime";
 import { buildMessageKql, parseSubstrateQueryResults } from "../src/api/search";
 import { findRecordingInMessages, parseTranscriptTurns, shareIdForUrl } from "../src/api/transcripts";
-import { parseSinceOrDate } from "../src/format";
+import {
+  formatChats,
+  formatMessage,
+  formatWatchEvent,
+  parseSinceOrDate,
+  sanitizeInlineText,
+  sanitizeTerminalText,
+} from "../src/format";
 
 describe("emotions mapping", () => {
   test("maps common emojis and skin tones to Teams keys and back", () => {
@@ -47,6 +59,94 @@ describe("markdown and mentions", () => {
 
   test("strips HTML to readable text with line breaks", () => {
     expect(htmlToReadableText("<p>Line 1</p><p>Line 2 &amp; more</p>")).toBe("Line 1\nLine 2 & more");
+  });
+
+  test("unescapeHtml ignores out-of-range and surrogate numeric entities without throwing", () => {
+    expect(unescapeHtml("ok &#128640; &#x1F680;")).toBe("ok 🚀 🚀");
+    expect(unescapeHtml("bad &#1114112; &#x110000; &#55296; &#99999999999999999;")).toBe(
+      "bad &#1114112; &#x110000; &#55296; &#99999999999999999;",
+    );
+    expect(htmlToReadableText("<p>Hi &#1114112;</p>")).toBe("Hi &#1114112;");
+  });
+
+  test("applyChatsvcMentions skips code/pre/a blocks and reports unmatched mentions", () => {
+    const html =
+      '<p>In code: <code>@Ada</code>, link: <a href="https://example.com">@Ada</a>, pre: <pre><code>@Ada</code></pre> and real @Ada!</p>';
+    const res = applyChatsvcMentions(html, [
+      { id: 0, userId: "ghost-id", name: "Ghost" },
+      { id: 1, userId: "ada-id", name: "Ada" },
+    ]);
+
+    expect(res.html).toContain("<code>@Ada</code>");
+    expect(res.html).toContain('<a href="https://example.com">@Ada</a>');
+    expect(res.html).toContain("<pre><code>@Ada</code></pre>");
+    expect(res.html).toContain('and real <span itemscope="" itemtype="http://schema.skype.com/Mention" itemid="0">Ada</span>!');
+    expect(res.matched).toEqual([{ id: 0, userId: "ada-id", name: "Ada" }]);
+    expect(res.notMentioned).toEqual(["Ghost"]);
+
+    const parsed = JSON.parse(res.propertiesMentions);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].itemid).toBe("0");
+    expect(parsed[0].displayName).toBe("Ada");
+  });
+
+  test("applyChatsvcMentions leaves code-only mention unmatched", () => {
+    const res = applyChatsvcMentions("<p><code>@Ada</code></p>", [
+      { id: 0, userId: "ada-id", name: "Ada" },
+    ]);
+    expect(res.html).toBe("<p><code>@Ada</code></p>");
+    expect(res.matched).toEqual([]);
+    expect(res.notMentioned).toEqual(["Ada"]);
+    expect(res.propertiesMentions).toBe("[]");
+  });
+});
+
+describe("terminal escape sanitization", () => {
+  test("strips OSC, CSI, C1, and carriage return control sequences while preserving newlines and tabs", () => {
+    const decoded = unescapeHtml("Hello &#27;]0;pwned&#7; \x1b]52;c;YWJj\x1b\\\x1b[31mred\x1b[0m\r\nLine\t2\x00\x9b2J");
+    const clean = sanitizeTerminalText(decoded);
+    expect(clean).toBe("Hello  red\nLine\t2");
+    expect(sanitizeInlineText("Line1\nLine2\tTab")).toBe("Line1 Line2 Tab");
+  });
+
+  test("formatters sanitize untrusted sender, text, titles, files, cards, and watch events", () => {
+    const msgOut = formatMessage({
+      message_id: "1",
+      time: "2026-12-14T10:00:00Z",
+      sender: "Eve\x1b]0;pwned\x07\nFake",
+      text: unescapeHtml("Look &#27;]0;pwned&#7; here\rFAKE"),
+      cards: ["Card \x1b[2J text"],
+      files: [{ name: "report\x1b]0;x\x07.pdf", link: "https://example.com/\x1b[31ma" }],
+    });
+    expect(msgOut).not.toContain("\x1b]0;");
+    expect(msgOut).not.toContain("\x07");
+    expect(msgOut).not.toContain("\r");
+    expect(msgOut).toContain("Eve Fake");
+    expect(msgOut).toContain("Look  hereFAKE");
+    expect(msgOut).toContain("report.pdf");
+
+    const chatOut = formatChats([
+      {
+        id: "19:abc",
+        title: "Chat\x1b]0;pwn\x07Title",
+        kind: "group",
+        unread: false,
+        last_message_preview: "Hi\x1b[31mthere",
+      },
+    ]);
+    expect(chatOut).not.toContain("\x1b]0;");
+    expect(chatOut).toContain("ChatTitle");
+
+    const watchOut = formatWatchEvent({
+      event_kind: "new_message",
+      conversation_id: "19:abc",
+      sender: "Mallory\x1b]0;x\x07",
+      text: "Hello\x1b[2Jworld",
+      received_at: "2026-12-14T10:00:00Z",
+    });
+    expect(watchOut).not.toContain("\x1b]0;");
+    expect(watchOut).toContain("Mallory");
+    expect(watchOut).toContain("Helloworld");
   });
 });
 
@@ -112,6 +212,25 @@ describe("safeOlderPageUrl", () => {
     ).toBeNull();
     expect(
       safeOlderPageUrl(BASE, "48:notes", `${BASE}/19%3Aother%40thread.v2/messages?syncState=a`),
+    ).toBeNull();
+  });
+
+  test("safeConversationsPageUrl validates and rewrites listChats backwardLinks", () => {
+    expect(
+      safeConversationsPageUrl(
+        BASE,
+        "https://emea.ng.msg.teams.microsoft.com/v1/users/ME/conversations?syncState=abc&pageSize=100",
+      ),
+    ).toBe(`${BASE}?syncState=abc&pageSize=100&view=msnp24Equivalent`);
+
+    expect(
+      safeConversationsPageUrl(BASE, "https://evil.example/v1/users/ME/conversations?syncState=a"),
+    ).toBeNull();
+    expect(
+      safeConversationsPageUrl(BASE, `${BASE}/19%3Aabc/messages?syncState=a`),
+    ).toBeNull();
+    expect(
+      safeConversationsPageUrl(BASE, `${BASE}/%2e%2e/conversations?syncState=a`),
     ).toBeNull();
   });
 });

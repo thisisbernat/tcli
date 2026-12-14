@@ -12,12 +12,14 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -47,21 +49,28 @@ jobs:
       - name: Resolve tag
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          if [[ ! "${TAG}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Invalid release tag: ${TAG}"
+            exit 1
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ steps.meta.outputs.tag }}
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: latest
+          bun-version: "1.4.5"
 
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
@@ -69,9 +78,11 @@ jobs:
 
       - name: Compile standalone binary
         shell: bash
+        env:
+          BUN_TARGET: ${{ matrix.bun_target }}
         run: |
           mkdir -p release-stage
-          bun build src/cli.ts --compile --target=${{ matrix.bun_target }} --outfile release-stage/tcli
+          bun build src/cli.ts --compile --target="${BUN_TARGET}" --outfile release-stage/tcli
           chmod +x release-stage/tcli
 
       - name: Ad-hoc sign macOS binary
@@ -89,14 +100,17 @@ jobs:
           ./release-stage/tcli --help >/dev/null
 
       - name: Package tarball
+        id: pkg
         shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
-          ARCHIVE="tcli-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          ARCHIVE="tcli-${TAG}-${TARGET}.tar.gz"
           tar -czf "${ARCHIVE}" -C release-stage tcli
           echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
-        id: pkg
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-${{ matrix.target }}
           path: ${{ steps.pkg.outputs.archive }}
@@ -105,23 +119,32 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Resolve tag
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          if [[ ! "${TAG}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Invalid release tag: ${TAG}"
+            exit 1
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ steps.meta.outputs.tag }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           merge-multiple: true
@@ -136,9 +159,9 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
         shell: bash
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" artifacts/tcli-*.tar.gz artifacts/checksums.txt --clobber
           else
@@ -147,20 +170,20 @@ jobs:
               --generate-notes
           fi
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: latest
+          bun-version: "1.4.5"
 
       - name: Update Homebrew tap (when HOMEBREW_TAP_TOKEN is configured)
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
         shell: bash
         run: |
           if [ -z "${TAP_TOKEN}" ]; then
             echo "::notice::HOMEBREW_TAP_TOKEN not set; skipping automatic homebrew-tap update."
             exit 0
           fi
-          TAG="${{ steps.meta.outputs.tag }}"
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/thisisbernat/homebrew-tap.git" tap-repo
           mkdir -p tap-repo/Formula
           bun run scripts/render-formula.ts "${TAG}" artifacts/checksums.txt > tap-repo/Formula/tcli.rb

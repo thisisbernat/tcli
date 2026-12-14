@@ -24,6 +24,7 @@ import {
   formatWatchEvent,
   parseSinceOrDate,
   printJson,
+  sanitizeInlineText,
   style,
 } from "./format";
 
@@ -113,7 +114,9 @@ authCmd
         tokens_cached: result.tokenCount,
       });
     } else {
-      const who = result.account.displayName || result.account.email || result.account.homeAccountId || "account";
+      const who = sanitizeInlineText(
+        result.account.displayName || result.account.email || result.account.homeAccountId || "account",
+      );
       console.log(style.green(`Signed in as ${style.bold(who)}`));
       if (result.account.homeTenantId) {
         console.log(`  tenant: ${result.account.homeTenantId}`);
@@ -156,7 +159,9 @@ authCmd
 
     console.log(`${style.bold("Profile:")} ${hasProfile ? style.green("present") : style.yellow("not initialized")} (${session.store.profileDir})`);
     if (account.displayName || account.email) {
-      console.log(`${style.bold("Account:")} ${account.displayName ?? ""}${account.email ? ` <${account.email}>` : ""}`);
+      const name = sanitizeInlineText(account.displayName ?? "");
+      const email = account.email ? ` <${sanitizeInlineText(account.email)}>` : "";
+      console.log(`${style.bold("Account:")} ${name}${email}`);
     }
     if (account.homeTenantId) {
       console.log(`${style.bold("Tenant:")}  ${account.homeTenantId}`);
@@ -197,21 +202,26 @@ authCmd
 
 authCmd
   .command("logout")
-  .description("Clear cached access tokens (and optionally delete the browser profile)")
-  .option("--purge-profile", "Also delete the saved browser sign-in profile")
-  .action(async function (this: Command, cmdOpts: { purgeProfile?: boolean }) {
+  .description("Sign out by clearing cached tokens and deleting the saved browser profile")
+  .option("--keep-profile", "Only clear cached tokens and keep the saved browser sign-in profile")
+  .option("--purge-profile", "Also delete the saved browser sign-in profile (default)")
+  .action(async function (
+    this: Command,
+    cmdOpts: { keepProfile?: boolean; purgeProfile?: boolean },
+  ) {
     const { session, opts } = makeSession(this);
+    const shouldPurge = cmdOpts.purgeProfile ? true : !cmdOpts.keepProfile;
     session.store.clearTokens();
-    if (cmdOpts.purgeProfile) {
+    if (shouldPurge) {
       session.store.purgeProfile();
     }
     if (opts.json) {
-      printJson({ logged_out: true, purged_profile: Boolean(cmdOpts.purgeProfile) });
+      printJson({ logged_out: true, purged_profile: shouldPurge });
     } else {
       console.log(
-        cmdOpts.purgeProfile
-          ? "Cleared cached tokens and deleted browser profile."
-          : "Cleared cached tokens. Pass --purge-profile to also remove the browser sign-in profile.",
+        shouldPurge
+          ? "Signed out: cleared cached tokens and deleted browser profile."
+          : "Cleared cached tokens (kept browser profile; next command will re-authenticate silently).",
       );
     }
   });
@@ -227,9 +237,11 @@ program
     if (opts.json) {
       printJson(me);
     } else {
-      console.log(`${style.bold(me.displayName || "(no name)")} ${style.dim(`(${me.id})`)}`);
+      console.log(
+        `${style.bold(sanitizeInlineText(me.displayName || "(no name)"))} ${style.dim(`(${sanitizeInlineText(me.id)})`)}`,
+      );
       if (me.mail || me.userPrincipalName) {
-        console.log(`  ${me.mail || me.userPrincipalName}`);
+        console.log(`  ${sanitizeInlineText(me.mail || me.userPrincipalName || "")}`);
       }
     }
   });
@@ -329,7 +341,7 @@ program
     if (opts.json) {
       printJson(result);
     } else {
-      console.log(formatRecentMessages(result.messages, result.next_cursor));
+      console.log(formatRecentMessages(result.messages, result.next_cursor, result.truncated));
     }
   });
 
@@ -438,13 +450,27 @@ program
       console.log(`  target: ${result.conversation_id}`);
       console.log(`  html:   ${result.html}`);
       if (result.mentions.length > 0) {
-        console.log(`  mentions: ${result.mentions.map((m) => `@${m.name} (${m.user_id})`).join(", ")}`);
+        console.log(`  mentions: ${result.mentions.map((m) => `@${sanitizeInlineText(m.name)} (${sanitizeInlineText(m.user_id)})`).join(", ")}`);
+      }
+      if (result.not_mentioned && result.not_mentioned.length > 0) {
+        console.log(
+          style.yellow(
+            `  not mentioned (not found in message text): ${result.not_mentioned.map(sanitizeInlineText).join(", ")}`,
+          ),
+        );
       }
     } else {
       console.log(
         `${style.green("Sent")} ${style.cyan(result.conversation_id)}` +
           (result.message_id ? ` ${style.dim(`#${result.message_id}`)}` : ""),
       );
+      if (result.not_mentioned && result.not_mentioned.length > 0) {
+        console.error(
+          style.yellow(
+            `warning: explicit --mention not found in message text: ${result.not_mentioned.map(sanitizeInlineText).join(", ")}`,
+          ),
+        );
+      }
     }
   });
 

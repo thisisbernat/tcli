@@ -96,6 +96,7 @@ export class AmsClient {
         sharingMode: "Inline",
         filename: filename || `image.${detected.ext}`,
       }),
+      redirect: "manual",
       signal: AbortSignal.timeout(30_000),
     });
 
@@ -120,6 +121,7 @@ export class AmsClient {
           "Content-Range": `bytes 0-${bytes.byteLength - 1}/${bytes.byteLength}`,
         },
         body: Buffer.from(bytes),
+        redirect: "manual",
         signal: AbortSignal.timeout(60_000),
       },
     );
@@ -159,6 +161,7 @@ export class AmsClient {
         Authorization: `skype_token ${authz.skypeToken}`,
         "x-ms-client-version": AMS_CLIENT_VERSION,
       },
+      redirect: "manual",
       signal: AbortSignal.timeout(30_000),
     });
 

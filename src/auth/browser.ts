@@ -173,10 +173,39 @@ export interface ManagedBrowser {
   close(): Promise<void>;
 }
 
-async function waitForCdpReady(endpoint: string, timeoutMs: number): Promise<void> {
+export interface BrowserExitState {
+  exited: boolean;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  error: Error | null;
+}
+
+export async function waitForCdpReady(
+  endpoint: string,
+  timeoutMs: number,
+  getExitState?: () => BrowserExitState,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastErr: unknown = null;
+
+  const checkExited = () => {
+    const state = getExitState?.();
+    if (!state?.exited) return;
+    if (state.error) throw state.error;
+    const reason =
+      state.signal !== null
+        ? `signal ${state.signal}`
+        : state.code !== null
+          ? `code ${state.code}`
+          : "unknown reason";
+    throw new Error(
+      `Browser exited before DevTools endpoint became ready (${reason}). ` +
+        "Another browser process may already be using this profile.",
+    );
+  };
+
   while (Date.now() < deadline) {
+    checkExited();
     try {
       const res = await fetch(`${endpoint}/json/version`, {
         signal: AbortSignal.timeout(1000),
@@ -185,8 +214,10 @@ async function waitForCdpReady(endpoint: string, timeoutMs: number): Promise<voi
     } catch (err) {
       lastErr = err;
     }
+    checkExited();
     await Bun.sleep(150);
   }
+  checkExited();
   throw new Error(
     `Timed out waiting for browser DevTools endpoint at ${endpoint}` +
       (lastErr ? `: ${String(lastErr)}` : ""),
@@ -226,26 +257,34 @@ export async function launchBrowser(opts: {
     detached: false,
   });
 
-  let exited = false;
-  let exitError: Error | null = null;
+  const exitState: BrowserExitState = {
+    exited: false,
+    code: null,
+    signal: null,
+    error: null,
+  };
   child.once("error", (err) => {
-    exited = true;
-    exitError = err;
+    exitState.exited = true;
+    exitState.error = err;
   });
-  child.once("exit", () => {
-    exited = true;
+  child.once("exit", (code, signal) => {
+    exitState.exited = true;
+    exitState.code = code;
+    exitState.signal = signal;
   });
 
   const endpoint = `http://127.0.0.1:${port}`;
   try {
-    await waitForCdpReady(endpoint, opts.readyTimeoutMs ?? 15_000);
+    await waitForCdpReady(endpoint, opts.readyTimeoutMs ?? 15_000, () => exitState);
   } catch (err) {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // ignore
+    if (!exitState.exited) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
     }
-    if (exitError) throw exitError;
+    if (exitState.error) throw exitState.error;
     throw err;
   }
 
@@ -254,7 +293,7 @@ export async function launchBrowser(opts: {
     port,
     headless: opts.headless,
     async close() {
-      if (exited) return;
+      if (exitState.exited) return;
       try {
         // Ask Chrome to close cleanly via SIGTERM so cookies & localStorage flush to disk.
         child.kill("SIGTERM");
@@ -262,10 +301,10 @@ export async function launchBrowser(opts: {
         return;
       }
       const deadline = Date.now() + 5000;
-      while (!exited && Date.now() < deadline) {
+      while (!exitState.exited && Date.now() < deadline) {
         await Bun.sleep(100);
       }
-      if (!exited) {
+      if (!exitState.exited) {
         try {
           child.kill("SIGKILL");
         } catch {

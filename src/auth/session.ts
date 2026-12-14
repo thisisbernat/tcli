@@ -15,7 +15,7 @@ import {
   scopeKey,
   type Scope,
 } from "./scopes";
-import { TokenStore, decodeJwtClaims, type CachedAuthz } from "./store";
+import { TokenStore, decodeJwtClaims, withFileLock, type CachedAuthz } from "./store";
 
 export const DEFAULT_REGION = "emea";
 export const DEFAULT_TROUTER_HOST = "go-eu.trouter.teams.microsoft.com";
@@ -172,7 +172,9 @@ export class TeamsSession {
           );
           const gotAny = result?.results?.some((r) => Boolean(r.token));
           if (gotAny) {
-            await cdp.persistMsalKeyCookies();
+            if (!this.endpoint) {
+              await cdp.persistMsalKeyCookies();
+            }
             acquired = result;
             break;
           }
@@ -214,49 +216,71 @@ export class TeamsSession {
 
   /**
    * Acquires a Bearer token for `scope`. Uses the local short-lived token cache first,
-   * and falls back to headless CDP refresh against the saved browser profile (or `--endpoint`).
+   * and falls back to headless CDP refresh against the saved browser profile (or `--endpoint`),
+   * serialized across parallel CLI invocations via a lock file.
    */
-  async getToken(scope: Scope, opts: { forceRefresh?: boolean } = {}): Promise<string> {
-    const key = scopeKey(scope, this.tenant);
-    if (!opts.forceRefresh) {
-      const cached = this.store.getToken(key, REFRESH_MARGIN_MS);
-      if (cached) {
-        this.log(`token cache hit for ${scope.resource}/${scope.name}`);
-        return cached.token;
-      }
-      // Also check if `.default` for the same resource already covers this scope
-      const defaultCached = this.store.getToken(
-        scopeKey({ resource: scope.resource, name: ".default" }, this.tenant),
-        REFRESH_MARGIN_MS,
-      );
-      if (defaultCached && scopeMatches(defaultCached.scopes, scope)) {
-        this.log(`token cache hit (.default) for ${scope.resource}/${scope.name}`);
-        return defaultCached.token;
-      }
+  async getToken(
+    scope: Scope,
+    opts: { forceRefresh?: boolean; rejectedToken?: string } = {},
+  ): Promise<string> {
+    const cachedToken = this.lookupCachedToken(scope);
+    if (!opts.forceRefresh && cachedToken) {
+      return cachedToken;
     }
 
-    const scopesToFetch = dedupeScopes([scope, ...CORE_PREFETCH_SCOPES]);
-    const acquired = await this.acquireFromBrowser(scopesToFetch, Boolean(opts.forceRefresh));
-    this.absorbMsalResult(acquired);
-    this.store.save();
+    return await withFileLock(this.store.refreshLockPath, async () => {
+      // Another process may have refreshed while we waited for the lock.
+      this.store.reload();
+      const refreshedCached = this.lookupCachedToken(scope);
+      if (
+        refreshedCached &&
+        (!opts.forceRefresh || (opts.rejectedToken && refreshedCached !== opts.rejectedToken))
+      ) {
+        return refreshedCached;
+      }
 
-    const exact = acquired.results.find(
-      (r) =>
-        r.resource.toLowerCase() === scope.resource.toLowerCase() &&
-        r.scope.toLowerCase() === scope.name.toLowerCase(),
-    );
-    if (exact?.token) return exact.token;
+      const scopesToFetch = dedupeScopes([scope, ...CORE_PREFETCH_SCOPES]);
+      const acquired = await this.acquireFromBrowser(scopesToFetch, Boolean(opts.forceRefresh));
+      this.absorbMsalResult(acquired);
+      this.store.save();
 
-    if (acquired.needsLogin) {
+      const exact = acquired.results.find(
+        (r) =>
+          r.resource.toLowerCase() === scope.resource.toLowerCase() &&
+          r.scope.toLowerCase() === scope.name.toLowerCase(),
+      );
+      if (exact?.token) return exact.token;
+
+      if (acquired.needsLogin) {
+        throw new AuthRequiredError(
+          `Teams sign-in required (${exact?.refreshError || "session expired"}). Run \`tcli auth login\`.`,
+        );
+      }
       throw new AuthRequiredError(
-        `Teams sign-in required (${exact?.refreshError || "session expired"}). Run \`tcli auth login\`.`,
+        `Could not acquire token for ${scope.resource}/${scope.name}` +
+          (exact?.refreshError ? ` (${exact.refreshError})` : "") +
+          ". Run `tcli auth login` if your session expired.",
       );
+    });
+  }
+
+  private lookupCachedToken(scope: Scope): string | null {
+    const key = scopeKey(scope, this.tenant);
+    const cached = this.store.getToken(key, REFRESH_MARGIN_MS);
+    if (cached) {
+      this.log(`token cache hit for ${scope.resource}/${scope.name}`);
+      return cached.token;
     }
-    throw new AuthRequiredError(
-      `Could not acquire token for ${scope.resource}/${scope.name}` +
-        (exact?.refreshError ? ` (${exact.refreshError})` : "") +
-        ". Run `tcli auth login` if your session expired.",
+    // Also check if `.default` for the same resource already covers this scope
+    const defaultCached = this.store.getToken(
+      scopeKey({ resource: scope.resource, name: ".default" }, this.tenant),
+      REFRESH_MARGIN_MS,
     );
+    if (defaultCached && scopeMatches(defaultCached.scopes, scope)) {
+      this.log(`token cache hit (.default) for ${scope.resource}/${scope.name}`);
+      return defaultCached.token;
+    }
+    return null;
   }
 
   private async acquireFromBrowser(
@@ -321,7 +345,9 @@ export class TeamsSession {
 
           const firstWanted = result.results[0];
           if (firstWanted?.token) {
-            await cdp.persistMsalKeyCookies();
+            if (!this.endpoint) {
+              await cdp.persistMsalKeyCookies();
+            }
             return result;
           }
           if (result.needsLogin) {
@@ -448,12 +474,21 @@ export class TeamsSession {
 
     const method = opts.method ?? "GET";
     let forceRefresh = false;
+    let didRefresh = false;
+    let rejectedToken: string | undefined;
+    let throttleRetries = 0;
 
-    for (let attempt = 0; attempt <= MAX_THROTTLE_RETRIES; attempt++) {
+    while (true) {
       const headers = new Headers(opts.headers);
+      let usedToken: string | undefined;
       if (!opts.anonymous) {
-        const token = await this.getToken(scope, { forceRefresh });
-        headers.set("Authorization", `Bearer ${token}`);
+        const shouldForce = forceRefresh;
+        forceRefresh = false;
+        usedToken = await this.getToken(scope, {
+          forceRefresh: shouldForce,
+          rejectedToken,
+        });
+        headers.set("Authorization", `Bearer ${usedToken}`);
         if (!opts.skipOrigin && !headers.has("Origin")) {
           headers.set("Origin", "https://teams.cloud.microsoft");
         }
@@ -478,20 +513,31 @@ export class TeamsSession {
         method,
         headers,
         body: bodyInit,
+        redirect: opts.anonymous ? "follow" : "manual",
         signal: AbortSignal.timeout(30_000),
       });
 
+      if (!opts.anonymous && response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("Location") ?? "(no Location header)";
+        throw new Error(
+          `Refusing to follow HTTP ${response.status} redirect on credentialed request to ${url} -> ${location}`,
+        );
+      }
+
       const retryAfter = response.headers.get("Retry-After");
 
-      if (response.status === 401 && !opts.anonymous && attempt === 0) {
+      if (response.status === 401 && !opts.anonymous && !didRefresh) {
         this.log(`401 on ${url}, forcing token refresh...`);
         this.store.deleteToken(scopeKey(scope, this.tenant));
+        didRefresh = true;
         forceRefresh = true;
+        rejectedToken = usedToken;
         continue;
       }
 
-      if (response.status === 429 && attempt < MAX_THROTTLE_RETRIES) {
-        const waitMs = parseRetryAfterMs(retryAfter) ?? 2000 * (attempt + 1);
+      if (response.status === 429 && throttleRetries < MAX_THROTTLE_RETRIES) {
+        throttleRetries++;
+        const waitMs = parseRetryAfterMs(retryAfter) ?? 2000 * throttleRetries;
         this.log(`429 throttled on ${url}, waiting ${waitMs}ms...`);
         await Bun.sleep(Math.min(waitMs, 30_000));
         continue;
@@ -524,8 +570,6 @@ export class TeamsSession {
         retryAfter,
       };
     }
-
-    throw new Error(`Request to ${url} failed after ${MAX_THROTTLE_RETRIES} retries`);
   }
 }
 

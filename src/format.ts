@@ -21,6 +21,34 @@ export function printJson(value: unknown): void {
   console.log(JSON.stringify(value, null, 2));
 }
 
+/**
+ * Strips ANSI/OSC escape sequences and C0/C1 control characters (keeping `\n` and `\t`)
+ * so untrusted Teams content cannot inject terminal escape sequences or overwrite output lines.
+ */
+export function sanitizeTerminalText(input: string): string {
+  if (!input) return "";
+  return input
+    .replace(/\r\n/g, "\n")
+    // OSC (7-bit ESC ] ... BEL/ST and 8-bit 0x9D ... 0x9C/BEL)
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x9d[^\x07\x9c]*(?:\x07|\x9c)/g, "")
+    // DCS / SOS / PM / APC string sequences
+    .replace(/\x1b[PX^_][^\x1b]*\x1b\\/g, "")
+    // CSI (ESC [ or 0x9B)
+    .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, "")
+    // 2-byte ESC sequences
+    .replace(/\x1b[@-Z\\-_]/g, "")
+    // Remaining C0/C1 control characters except \n (0x0A) and \t (0x09)
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+}
+
+/**
+ * Sanitizes untrusted text meant for a single terminal line (collapsing newlines/tabs to spaces).
+ */
+export function sanitizeInlineText(input: string): string {
+  return sanitizeTerminalText(input).replace(/[\n\t]+/g, " ");
+}
+
 export function formatLocalTime(iso?: string): string {
   if (!iso) return "-";
   const date = new Date(iso);
@@ -76,10 +104,11 @@ export function formatChats(chats: ChatSummary[]): string {
       const badge = chat.unread ? style.yellow("●") : " ";
       const time = style.dim(formatLocalTime(chat.last_message_at).padEnd(16));
       const kind = style.dim(`[${chat.kind}]`.padEnd(10));
+      const title = sanitizeInlineText(chat.title);
       const preview = chat.last_message_preview
-        ? style.dim(` — ${chat.last_message_preview.replace(/\s+/g, " ").slice(0, 70)}`)
+        ? style.dim(` — ${sanitizeInlineText(chat.last_message_preview).replace(/\s+/g, " ").slice(0, 70)}`)
         : "";
-      return `${badge} ${time} ${kind} ${style.bold(chat.title)}${preview}\n  ${style.cyan(chat.id)}`;
+      return `${badge} ${time} ${kind} ${style.bold(title)}${preview}\n  ${style.cyan(sanitizeInlineText(chat.id))}`;
     })
     .join("\n");
 }
@@ -89,54 +118,59 @@ export function formatChannels(channels: ChannelSummary[]): string {
   return channels
     .map((ch) => {
       const membership = ch.membership_type && ch.membership_type !== "standard"
-        ? style.dim(` (${ch.membership_type})`)
+        ? style.dim(` (${sanitizeInlineText(ch.membership_type)})`)
         : "";
-      return `${style.bold(ch.team)} / ${style.green(ch.channel)}${membership}\n  ${style.cyan(ch.id)}`;
+      return `${style.bold(sanitizeInlineText(ch.team))} / ${style.green(sanitizeInlineText(ch.channel))}${membership}\n  ${style.cyan(sanitizeInlineText(ch.id))}`;
     })
     .join("\n");
 }
 
 export function formatMessage(m: MessageView, headerPrefix?: string): string {
   const lines: string[] = [];
-  const who = style.bold(m.sender || m.sender_id || "Unknown");
+  const who = style.bold(sanitizeInlineText(m.sender || m.sender_id || "Unknown"));
   const when = style.dim(formatLocalTime(m.time));
-  const id = style.dim(`#${m.message_id}`);
+  const id = style.dim(`#${sanitizeInlineText(m.message_id)}`);
   const edited = m.edited_at ? style.dim(" (edited)") : "";
-  const prefix = headerPrefix ? `${style.magenta(headerPrefix)}  ` : "";
+  const prefix = headerPrefix ? `${style.magenta(sanitizeInlineText(headerPrefix))}  ` : "";
   lines.push(`${prefix}${who} ${when} ${id}${edited}`);
 
   if (m.subject) {
-    lines.push(`  ${style.bold(`Subject: ${m.subject}`)}`);
+    lines.push(`  ${style.bold(`Subject: ${sanitizeInlineText(m.subject)}`)}`);
   }
   if (m.quote) {
-    lines.push(
-      `  ${style.dim(`> ${m.quote.sender ? `${m.quote.sender}: ` : ""}${m.quote.text.replace(/\s+/g, " ").slice(0, 120)}`)}`,
-    );
+    const quoteSender = m.quote.sender ? `${sanitizeInlineText(m.quote.sender)}: ` : "";
+    const quoteText = sanitizeInlineText(m.quote.text).replace(/\s+/g, " ").slice(0, 120);
+    lines.push(`  ${style.dim(`> ${quoteSender}${quoteText}`)}`);
   }
   if (m.text) {
-    for (const line of m.text.split("\n")) {
+    for (const line of sanitizeTerminalText(m.text).split("\n")) {
       lines.push(`  ${line}`);
     }
   }
   if (m.cards && m.cards.length > 0) {
     for (const card of m.cards) {
-      lines.push(`  ${style.dim(`[card] ${card.slice(0, 200)}`)}`);
+      lines.push(`  ${style.dim(`[card] ${sanitizeInlineText(card).slice(0, 200)}`)}`);
     }
   }
   if (m.images && m.images.length > 0) {
     const imgSummary = m.images
-      .map((img) => `${img.kind}:${img.image_id}${img.alt ? ` (${img.alt})` : ""}`)
+      .map((img) => {
+        const alt = img.alt ? ` (${sanitizeInlineText(img.alt)})` : "";
+        return `${sanitizeInlineText(img.kind)}:${sanitizeInlineText(img.image_id)}${alt}`;
+      })
       .join(", ");
     lines.push(`  ${style.cyan(`[images] ${imgSummary}`)}`);
   }
   if (m.files && m.files.length > 0) {
     for (const f of m.files) {
-      lines.push(`  ${style.cyan(`[file] ${f.name}`)} ${style.dim(f.link)}`);
+      lines.push(
+        `  ${style.cyan(`[file] ${sanitizeInlineText(f.name)}`)} ${style.dim(sanitizeInlineText(f.link))}`,
+      );
     }
   }
   if (m.reactions && m.reactions.length > 0) {
     const r = m.reactions
-      .map((rx) => `${rx.emoji} ${rx.count}${rx.mine ? "*" : ""}`)
+      .map((rx) => `${sanitizeInlineText(rx.emoji)} ${rx.count}${rx.mine ? "*" : ""}`)
       .join("  ");
     lines.push(`  ${style.dim(r)}`);
   }
@@ -151,14 +185,22 @@ export function formatMessages(messages: MessageView[]): string {
 export function formatRecentMessages(
   messages: RecentMessageItem[],
   nextCursor: string | null,
+  truncated = false,
 ): string {
   if (messages.length === 0) return style.dim("No recent messages.");
   const body = messages
     .map((m) => formatMessage(m, `[${m.conversation}]`))
     .join("\n\n");
-  return nextCursor
-    ? `${body}\n\n${style.dim(`Next page: --cursor ${nextCursor}`)}`
-    : body;
+  const footers: string[] = [];
+  if (nextCursor) {
+    footers.push(style.dim(`Next page: --cursor ${sanitizeInlineText(nextCursor)}`));
+  }
+  if (truncated) {
+    footers.push(
+      style.yellow("Note: one or more busy conversations reached the per-conversation page cap."),
+    );
+  }
+  return footers.length > 0 ? `${body}\n\n${footers.join("\n")}` : body;
 }
 
 export function formatSearchResults(res: SearchResults): string {
@@ -166,40 +208,52 @@ export function formatSearchResults(res: SearchResults): string {
 
   if (res.messages.items.length > 0) {
     const rows = res.messages.items.map((m) => {
-      const who = style.bold(m.sender || m.sender_email || "Unknown");
+      const who = style.bold(sanitizeInlineText(m.sender || m.sender_email || "Unknown"));
       const when = style.dim(formatLocalTime(m.time));
-      return `${who} ${when}  ${style.cyan(m.conversation_id)} ${style.dim(`#${m.message_id}`)}\n  ${m.snippet}`;
+      const convId = sanitizeInlineText(m.conversation_id);
+      const msgId = sanitizeInlineText(m.message_id);
+      const snippet = sanitizeTerminalText(m.snippet).replace(/\n/g, "\n  ");
+      return `${who} ${when}  ${style.cyan(convId)} ${style.dim(`#${msgId}`)}\n  ${snippet}`;
     });
     sections.push(`${style.bold(`Messages (${res.messages.total})`)}\n${rows.join("\n\n")}`);
   }
 
   if (res.people.items.length > 0) {
     const rows = res.people.items.map((p) => {
-      const role = [p.job_title, p.department].filter(Boolean).join(" · ");
-      const email = p.emails[0] || p.upn || "";
-      return `${style.bold(p.display_name)}${email ? ` <${email}>` : ""}${role ? style.dim(` — ${role}`) : ""}${p.user_id ? `\n  ${style.cyan(p.user_id)}` : ""}`;
+      const role = [p.job_title, p.department]
+        .filter((s): s is string => Boolean(s))
+        .map(sanitizeInlineText)
+        .join(" · ");
+      const email = sanitizeInlineText(p.emails[0] || p.upn || "");
+      const name = sanitizeInlineText(p.display_name);
+      const userId = p.user_id ? `\n  ${style.cyan(sanitizeInlineText(p.user_id))}` : "";
+      return `${style.bold(name)}${email ? ` <${email}>` : ""}${role ? style.dim(` — ${role}`) : ""}${userId}`;
     });
     sections.push(`${style.bold(`People (${res.people.total})`)}\n${rows.join("\n")}`);
   }
 
   if (res.chats.items.length > 0) {
     const rows = res.chats.items.map(
-      (c) => `${style.bold(c.name || c.members.join(", ") || c.thread_id)}\n  ${style.cyan(c.thread_id)}`,
+      (c) =>
+        `${style.bold(sanitizeInlineText(c.name || c.members.join(", ") || c.thread_id))}\n  ${style.cyan(sanitizeInlineText(c.thread_id))}`,
     );
     sections.push(`${style.bold(`Chats (${res.chats.total})`)}\n${rows.join("\n")}`);
   }
 
   if (res.channels.items.length > 0) {
-    const rows = res.channels.items.map(
-      (c) => `${style.bold(c.team_name ? `${c.team_name} / ${c.name}` : c.name)}\n  ${style.cyan(c.thread_id)}`,
-    );
+    const rows = res.channels.items.map((c) => {
+      const label = c.team_name ? `${c.team_name} / ${c.name}` : c.name;
+      return `${style.bold(sanitizeInlineText(label))}\n  ${style.cyan(sanitizeInlineText(c.thread_id))}`;
+    });
     sections.push(`${style.bold(`Channels (${res.channels.total})`)}\n${rows.join("\n")}`);
   }
 
   if (res.files.items.length > 0) {
-    const rows = res.files.items.map(
-      (f) => `${style.bold(f.name)}${f.author ? style.dim(` by ${f.author}`) : ""}${f.url ? `\n  ${style.cyan(f.url)}` : ""}`,
-    );
+    const rows = res.files.items.map((f) => {
+      const author = f.author ? style.dim(` by ${sanitizeInlineText(f.author)}`) : "";
+      const url = f.url ? `\n  ${style.cyan(sanitizeInlineText(f.url))}` : "";
+      return `${style.bold(sanitizeInlineText(f.name))}${author}${url}`;
+    });
     sections.push(`${style.bold(`Files (${res.files.total})`)}\n${rows.join("\n")}`);
   }
 
@@ -213,12 +267,12 @@ export function formatMeetings(meetings: MeetingItem[]): string {
       const range = m.all_day
         ? `${formatLocalTime(m.start).slice(0, 10)} (all day)`
         : `${formatLocalTime(m.start)} – ${formatLocalTime(m.end).slice(11)}`;
-      const org = m.organizer ? style.dim(` · ${m.organizer}`) : "";
-      const resp = m.response ? style.dim(` [${m.response}]`) : "";
+      const org = m.organizer ? style.dim(` · ${sanitizeInlineText(m.organizer)}`) : "";
+      const resp = m.response ? style.dim(` [${sanitizeInlineText(m.response)}]`) : "";
       const extras: string[] = [];
-      if (m.meeting_chat_id) extras.push(`  chat: ${style.cyan(m.meeting_chat_id)}`);
-      if (m.join_url) extras.push(`  join: ${style.dim(m.join_url)}`);
-      return `${style.dim(range)}  ${style.bold(m.title)}${org}${resp}${extras.length ? `\n${extras.join("\n")}` : ""}`;
+      if (m.meeting_chat_id) extras.push(`  chat: ${style.cyan(sanitizeInlineText(m.meeting_chat_id))}`);
+      if (m.join_url) extras.push(`  join: ${style.dim(sanitizeInlineText(m.join_url))}`);
+      return `${style.dim(range)}  ${style.bold(sanitizeInlineText(m.title))}${org}${resp}${extras.length ? `\n${extras.join("\n")}` : ""}`;
     })
     .join("\n\n");
 }
@@ -226,22 +280,23 @@ export function formatMeetings(meetings: MeetingItem[]): string {
 export function formatAvailability(people: PersonAvailability[]): string {
   return people
     .map((p) => {
-      if (p.error) return `${style.bold(p.email)}: ${style.red(p.error)}`;
-      if (p.busy.length === 0) return `${style.bold(p.email)}: ${style.green("Free")}`;
+      const email = sanitizeInlineText(p.email);
+      if (p.error) return `${style.bold(email)}: ${style.red(sanitizeInlineText(p.error))}`;
+      if (p.busy.length === 0) return `${style.bold(email)}: ${style.green("Free")}`;
       const slots = p.busy
         .map(
           (s) =>
-            `  ${formatLocalTime(s.start)} – ${formatLocalTime(s.end).slice(11)}  ${style.yellow(s.status)}`,
+            `  ${formatLocalTime(s.start)} – ${formatLocalTime(s.end).slice(11)}  ${style.yellow(sanitizeInlineText(s.status))}`,
         )
         .join("\n");
-      return `${style.bold(p.email)}:\n${slots}`;
+      return `${style.bold(email)}:\n${slots}`;
     })
     .join("\n\n");
 }
 
 export function formatTranscript(t: MeetingTranscript): string {
   const header: string[] = [];
-  if (t.recording_name) header.push(style.bold(t.recording_name));
+  if (t.recording_name) header.push(style.bold(sanitizeInlineText(t.recording_name)));
   if (t.created_at) header.push(style.dim(formatLocalTime(t.created_at)));
   const turns =
     t.turns.length === 0
@@ -249,7 +304,7 @@ export function formatTranscript(t: MeetingTranscript): string {
       : t.turns
           .map(
             (turn) =>
-              `${style.dim(`[${formatDurationSeconds(turn.start_seconds)}]`)} ${style.bold(turn.speaker)}: ${turn.text}`,
+              `${style.dim(`[${formatDurationSeconds(turn.start_seconds)}]`)} ${style.bold(sanitizeInlineText(turn.speaker))}: ${sanitizeTerminalText(turn.text)}`,
           )
           .join("\n");
   return header.length > 0 ? `${header.join(" · ")}\n\n${turns}` : turns;
@@ -257,15 +312,18 @@ export function formatTranscript(t: MeetingTranscript): string {
 
 export function formatWatchEvent(ev: WatchEvent): string {
   const when = style.dim(formatLocalTime(ev.received_at));
-  const kind = style.magenta(ev.event_kind);
-  const conv = ev.conversation_id ? ` ${style.cyan(ev.conversation_id)}` : "";
+  const kind = style.magenta(sanitizeInlineText(ev.event_kind));
+  const conv = ev.conversation_id ? ` ${style.cyan(sanitizeInlineText(ev.conversation_id))}` : "";
   if (ev.event_kind === "new_message" || ev.event_kind === "message_update") {
-    const who = ev.sender ? ` ${style.bold(ev.sender)}:` : "";
-    const text = ev.text ? ` ${ev.text.replace(/\s+/g, " ").slice(0, 140)}` : "";
+    const who = ev.sender ? ` ${style.bold(sanitizeInlineText(ev.sender))}:` : "";
+    const text = ev.text
+      ? ` ${sanitizeInlineText(ev.text).replace(/\s+/g, " ").slice(0, 140)}`
+      : "";
     return `${when} ${kind}${conv}${who}${text}`;
   }
   if (ev.event_kind === "typing") {
-    return `${when} ${kind}${conv} ${ev.sender || ev.sender_id || "someone"} (${ev.typing})`;
+    const who = sanitizeInlineText(ev.sender || ev.sender_id || "someone");
+    return `${when} ${kind}${conv} ${who} (${sanitizeInlineText(ev.typing ?? "")})`;
   }
   return `${when} ${kind}${conv}`;
 }
