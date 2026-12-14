@@ -17,6 +17,35 @@ export interface DownloadedImage {
   contentType: string;
 }
 
+export interface ValidatedImage {
+  filename: string;
+  mimeType: string;
+  ext: string;
+  bytes: number;
+}
+
+export function validateImageUpload(bytes: Uint8Array, filename?: string): ValidatedImage {
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_UPLOAD_BYTES) {
+    throw new Error(
+      `Image size must be between 1 byte and ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB` +
+        (filename ? ` (${filename})` : ""),
+    );
+  }
+  const detected = sniffImageType(bytes);
+  if (!detected) {
+    throw new Error(
+      "Image must be a valid PNG, JPEG, GIF, or WebP file" +
+        (filename ? ` (${filename})` : ""),
+    );
+  }
+  return {
+    filename: filename || `image.${detected.ext}`,
+    mimeType: detected.mimeType,
+    ext: detected.ext,
+    bytes: bytes.byteLength,
+  };
+}
+
 export function sniffImageType(bytes: Uint8Array): { mimeType: string; ext: string } | null {
   if (bytes.length < 12) return null;
   if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
@@ -67,15 +96,7 @@ export class AmsClient {
     bytes: Uint8Array,
     filename?: string,
   ): Promise<AmsUploadedImage> {
-    if (bytes.byteLength === 0 || bytes.byteLength > MAX_UPLOAD_BYTES) {
-      throw new Error(
-        `Image size must be between 1 byte and ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB`,
-      );
-    }
-    const detected = sniffImageType(bytes);
-    if (!detected) {
-      throw new Error("Image must be a valid PNG, JPEG, GIF, or WebP file");
-    }
+    const validated = validateImageUpload(bytes, filename);
 
     const authz = await this.session.getAuthz();
     const authHeaders = {
@@ -94,7 +115,7 @@ export class AmsClient {
         type: "pish/image",
         permissions: { [conversationId]: ["read"] },
         sharingMode: "Inline",
-        filename: filename || `image.${detected.ext}`,
+        filename: validated.filename,
       }),
       redirect: "manual",
       signal: AbortSignal.timeout(30_000),
@@ -134,7 +155,7 @@ export class AmsClient {
     return {
       objectId,
       url: `${AMS_BASE}v1/objects/${objectId}/views/imgpsh_fullsize`,
-      mimeType: detected.mimeType,
+      mimeType: validated.mimeType,
     };
   }
 

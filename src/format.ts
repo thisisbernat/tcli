@@ -1,5 +1,11 @@
 import type { MeetingItem, PersonAvailability } from "./api/calendar";
-import type { ChannelSummary, ChatSummary, RecentMessageItem } from "./api/chats";
+import type {
+  ChannelSummary,
+  ChatSummary,
+  RecentConversationFailure,
+  RecentMessageItem,
+  RecentTruncationInfo,
+} from "./api/chats";
 import type { MessageView } from "./api/message-parser";
 import type { WatchEvent } from "./api/realtime";
 import type { SearchResults } from "./api/search";
@@ -186,18 +192,48 @@ export function formatRecentMessages(
   messages: RecentMessageItem[],
   nextCursor: string | null,
   truncated = false,
+  truncation?: RecentTruncationInfo,
+  failedConversations?: RecentConversationFailure[],
 ): string {
-  if (messages.length === 0) return style.dim("No recent messages.");
-  const body = messages
-    .map((m) => formatMessage(m, `[${m.conversation}]`))
-    .join("\n\n");
+  const body =
+    messages.length === 0
+      ? style.dim("No recent messages.")
+      : messages.map((m) => formatMessage(m, `[${m.conversation}]`)).join("\n\n");
   const footers: string[] = [];
   if (nextCursor) {
     footers.push(style.dim(`Next page: --cursor ${sanitizeInlineText(nextCursor)}`));
   }
   if (truncated) {
+    const reasons: string[] = [];
+    if (truncation?.conversation_list_capped) {
+      reasons.push("conversation discovery reached the 80-chat / 5-page limit");
+    }
+    if (truncation?.chats_skipped) {
+      reasons.push(`${truncation.chats_skipped} active chat(s) skipped by candidate budget`);
+    }
+    if (truncation?.channels_skipped) {
+      reasons.push(`${truncation.channels_skipped} active channel(s) skipped by candidate budget`);
+    }
+    if (truncation?.message_pages_capped) {
+      reasons.push("one or more busy conversations reached the per-conversation page cap");
+    }
+    const detail =
+      reasons.length > 0
+        ? reasons.join("; ")
+        : "one or more busy conversations reached the per-conversation page cap";
+    footers.push(style.yellow(`Note: results may be incomplete (${detail}).`));
+  }
+  if (failedConversations && failedConversations.length > 0) {
+    const summary = failedConversations
+      .slice(0, 5)
+      .map((f) => `${sanitizeInlineText(f.conversation)} (${sanitizeInlineText(f.error)})`)
+      .join("; ");
+    const extra =
+      failedConversations.length > 5 ? ` (+${failedConversations.length - 5} more)` : "";
     footers.push(
-      style.yellow("Note: one or more busy conversations reached the per-conversation page cap."),
+      style.yellow(
+        `Warning: failed to read ${failedConversations.length} conversation(s): ${summary}${extra}`,
+      ),
     );
   }
   return footers.length > 0 ? `${body}\n\n${footers.join("\n")}` : body;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
-import { Command } from "commander";
+import { Command, CommanderError } from "commander";
 import pkg from "../package.json" with { type: "json" };
 import { CalendarClient } from "./api/calendar";
 import { ChatsClient } from "./api/chats";
@@ -11,6 +11,12 @@ import { SearchClient, type SearchScope } from "./api/search";
 import { TranscriptsClient } from "./api/transcripts";
 import { resolveScopeAlias } from "./auth/scopes";
 import { AuthRequiredError, TeamsApiError, TeamsSession } from "./auth/session";
+import {
+  parseIntOption,
+  parseRecentKinds,
+  parseSearchScope,
+  type RecentKind,
+} from "./cli-options";
 import {
   formatAvailability,
   formatChannels,
@@ -95,10 +101,10 @@ const authCmd = program.command("auth").description("Manage Microsoft Teams web 
 authCmd
   .command("login")
   .description("Sign in to Microsoft Teams via browser and cache MSAL session")
-  .option("--timeout <seconds>", "Sign-in timeout in seconds", "300")
-  .action(async function (this: Command, cmdOpts: { timeout: string }) {
+  .option("--timeout <seconds>", "Sign-in timeout in seconds (min 15)", parseIntOption(15), 300)
+  .action(async function (this: Command, cmdOpts: { timeout: number }) {
     const { session, opts } = makeSession(this);
-    const timeoutMs = Math.max(15, Number.parseInt(cmdOpts.timeout, 10) || 300) * 1000;
+    const timeoutMs = cmdOpts.timeout * 1000;
     const result = await session.login({
       timeoutMs,
       onStatus: (msg) => {
@@ -251,12 +257,12 @@ program
 program
   .command("chats")
   .description("List Teams chats (1:1, group, and meeting chats), newest activity first")
-  .option("-l, --limit <n>", "Maximum number of chats (1-200)", "50")
+  .option("-l, --limit <n>", "Maximum number of chats (1-200)", parseIntOption(1, 200), 50)
   .option("--unread", "Only show unread chats")
-  .action(async function (this: Command, cmdOpts: { limit: string; unread?: boolean }) {
+  .action(async function (this: Command, cmdOpts: { limit: number; unread?: boolean }) {
     const { session, opts } = makeSession(this);
     const chats = await new ChatsClient(session).listChats({
-      limit: Number.parseInt(cmdOpts.limit, 10) || 50,
+      limit: cmdOpts.limit,
       unreadOnly: cmdOpts.unread,
     });
     if (opts.json) {
@@ -288,18 +294,18 @@ program
   .command("read")
   .description("Read messages from a chat or channel, oldest first")
   .argument("<conversation-id>", "Chat or channel conversation ID")
-  .option("-l, --limit <n>", "Number of messages to return (1-200)", "30")
+  .option("-l, --limit <n>", "Number of messages to return (1-200)", parseIntOption(1, 200), 30)
   .option("--before <message-id>", "Return only messages older than this message ID")
   .option("--thread <root-id>", "Read one channel thread (root message ID)")
   .action(async function (
     this: Command,
     conversationId: string,
-    cmdOpts: { limit: string; before?: string; thread?: string },
+    cmdOpts: { limit: number; before?: string; thread?: string },
   ) {
     const { session, opts } = makeSession(this);
     const result = await new ChatsClient(session).readMessages({
       conversationId,
-      limit: Number.parseInt(cmdOpts.limit, 10) || 30,
+      limit: cmdOpts.limit,
       beforeMessageId: cmdOpts.before,
       threadRootId: cmdOpts.thread,
     });
@@ -314,34 +320,34 @@ program
   .command("recent")
   .description("Show newest messages across chats, channels, and meetings")
   .option("--since <time>", "ISO 8601 timestamp or relative duration (e.g. 24h, 7d, 30m)", "24h")
-  .option("-l, --limit <n>", "Number of messages to return (1-200)", "50")
-  .option("--unread", "Only include unread chats")
-  .option("--kind <kinds>", "Comma-separated kinds: chat,channel,meeting")
+  .option("-l, --limit <n>", "Number of messages to return (1-200)", parseIntOption(1, 200), 50)
+  .option("--unread", "Only include unread conversations")
+  .option("--kind <kinds>", "Comma-separated kinds: chat,channel,meeting", parseRecentKinds)
   .option("--cursor <cursor>", "Pagination cursor from a previous call")
   .action(async function (
     this: Command,
-    cmdOpts: { since: string; limit: string; unread?: boolean; kind?: string; cursor?: string },
+    cmdOpts: { since: string; limit: number; unread?: boolean; kind?: RecentKind[]; cursor?: string },
   ) {
     const { session, opts } = makeSession(this);
-    const kinds = cmdOpts.kind
-      ? cmdOpts.kind
-          .split(",")
-          .map((k) => k.trim().toLowerCase())
-          .filter((k): k is "chat" | "channel" | "meeting" =>
-            k === "chat" || k === "channel" || k === "meeting",
-          )
-      : undefined;
     const result = await new ChatsClient(session).recentMessages({
       since: cmdOpts.cursor ? undefined : parseSinceOrDate(cmdOpts.since, "past"),
-      limit: Number.parseInt(cmdOpts.limit, 10) || 50,
+      limit: cmdOpts.limit,
       unreadOnly: cmdOpts.unread,
-      kinds,
+      kinds: cmdOpts.kind,
       cursor: cmdOpts.cursor,
     });
     if (opts.json) {
       printJson(result);
     } else {
-      console.log(formatRecentMessages(result.messages, result.next_cursor, result.truncated));
+      console.log(
+        formatRecentMessages(
+          result.messages,
+          result.next_cursor,
+          result.truncated,
+          result.truncation,
+          result.failed_conversations,
+        ),
+      );
     }
   });
 
@@ -351,41 +357,41 @@ program
   .command("search")
   .description("Search Teams messages, people, chats, channels, and files via Substrate Search")
   .argument("<query>", "Search query text")
-  .option("-s, --scope <scope>", "Search scope: messages, all, people, chats, channels, files", "messages")
+  .option(
+    "-s, --scope <scope>",
+    "Search scope: messages, all, people, chats, channels, files",
+    parseSearchScope,
+    "messages",
+  )
   .option("--in <conversation-id>", "Restrict message search to one chat/conversation ID")
   .option("--from <user-id-or-mri>", "Filter messages by sender user ID or MRI")
   .option("--mentions-me", "Only messages mentioning you")
   .option("--has-attachment", "Only messages with attachments")
-  .option("-l, --limit <n>", "Maximum results (1-100)", "20")
-  .option("--offset <n>", "Result offset for pagination", "0")
+  .option("-l, --limit <n>", "Maximum results (1-100)", parseIntOption(1, 100), 20)
+  .option("--offset <n>", "Result offset for pagination", parseIntOption(0), 0)
   .action(async function (
     this: Command,
     query: string,
     cmdOpts: {
-      scope: string;
+      scope: SearchScope;
       in?: string;
       from?: string;
       mentionsMe?: boolean;
       hasAttachment?: boolean;
-      limit: string;
-      offset: string;
+      limit: number;
+      offset: number;
     },
   ) {
     const { session, opts } = makeSession(this);
-    const validScopes: SearchScope[] = ["messages", "all", "people", "chats", "channels", "files"];
-    const scope = cmdOpts.scope.toLowerCase() as SearchScope;
-    if (!validScopes.includes(scope)) {
-      throw new Error(`Invalid --scope "${cmdOpts.scope}". Use one of: ${validScopes.join(", ")}`);
-    }
     const result = await new SearchClient(session).search({
       query,
-      scope,
+      scope: cmdOpts.scope,
       inChat: cmdOpts.in,
       fromMri: cmdOpts.from,
       mentionsMe: cmdOpts.mentionsMe,
       hasAttachment: cmdOpts.hasAttachment,
-      limit: Number.parseInt(cmdOpts.limit, 10) || 20,
-      offset: Number.parseInt(cmdOpts.offset, 10) || 0,
+      limit: cmdOpts.limit,
+      offset: cmdOpts.offset,
     });
     if (opts.json) {
       printJson(result);
@@ -451,6 +457,11 @@ program
       console.log(`  html:   ${result.html}`);
       if (result.mentions.length > 0) {
         console.log(`  mentions: ${result.mentions.map((m) => `@${sanitizeInlineText(m.name)} (${sanitizeInlineText(m.user_id)})`).join(", ")}`);
+      }
+      if (result.images && result.images.length > 0) {
+        console.log(
+          `  images: ${result.images.map((img) => `${sanitizeInlineText(img.filename)} (${img.mime_type}, ${img.bytes} bytes)`).join(", ")}`,
+        );
       }
       if (result.not_mentioned && result.not_mentioned.length > 0) {
         console.log(
@@ -574,12 +585,12 @@ program
   .command("watch")
   .description("Stream realtime Teams events (messages, edits, typing, presence) over Trouter")
   .option("--conversation <id>", "Only emit events for one conversation ID")
-  .option("--timeout <seconds>", "Stop after this many seconds")
+  .option("--timeout <seconds>", "Stop after this many seconds", parseIntOption(1))
   .option("--once", "Exit after the first matching event")
   .option("--raw", "Include raw Trouter payload (with --json)")
   .action(async function (
     this: Command,
-    cmdOpts: { conversation?: string; timeout?: string; once?: boolean; raw?: boolean },
+    cmdOpts: { conversation?: string; timeout?: number; once?: boolean; raw?: boolean },
   ) {
     const { session, opts } = makeSession(this);
     const ac = new AbortController();
@@ -590,7 +601,7 @@ program
     try {
       await watchEvents(session, {
         conversationId: cmdOpts.conversation,
-        timeoutSeconds: cmdOpts.timeout ? Number.parseInt(cmdOpts.timeout, 10) : undefined,
+        timeoutSeconds: cmdOpts.timeout,
         once: cmdOpts.once,
         includeRaw: cmdOpts.raw,
         signal: ac.signal,
@@ -618,18 +629,18 @@ program
   .description("List Teams/Outlook calendar meetings in a time window")
   .option("--start <iso>", "Window start (ISO 8601; defaults to start of today UTC)")
   .option("--end <iso>", "Window end (ISO 8601; defaults to start + --days)")
-  .option("--days <n>", "Number of days from start when --end is omitted (max 62)", "7")
+  .option("--days <n>", "Number of days from start when --end is omitted (1-62)", parseIntOption(1, 62), 7)
   .action(async function (
     this: Command,
-    cmdOpts: { start?: string; end?: string; days: string },
+    cmdOpts: { start?: string; end?: string; days: number },
   ) {
     const { session, opts } = makeSession(this);
     const start = cmdOpts.start ? parseSinceOrDate(cmdOpts.start, "future") : undefined;
     let end: Date | undefined;
     if (cmdOpts.end) {
       end = parseSinceOrDate(cmdOpts.end, "future");
-    } else if (cmdOpts.days) {
-      const days = Math.max(1, Math.min(Number.parseInt(cmdOpts.days, 10) || 7, 62));
+    } else {
+      const days = cmdOpts.days;
       const base =
         start ??
         new Date(
@@ -734,11 +745,48 @@ program
 
 // ─── main ─────────────────────────────────────────────────────────────────────
 
+function configureCommandTree(cmd: Command, isJson: boolean): void {
+  cmd.exitOverride();
+  cmd.configureOutput({
+    outputError: () => {},
+    ...(isJson ? { writeErr: () => {} } : {}),
+  });
+  for (const sub of cmd.commands) {
+    configureCommandTree(sub, isJson);
+  }
+}
+
 async function main(): Promise<void> {
+  const isJson = process.argv.includes("--json");
+  configureCommandTree(program, isJson);
+
   try {
     await program.parseAsync(process.argv);
   } catch (err) {
-    const isJson = process.argv.includes("--json");
+    if (err instanceof CommanderError) {
+      if (err.exitCode === 0) {
+        return;
+      }
+      if (err.code === "commander.help") {
+        if (isJson) {
+          console.error(
+            JSON.stringify({
+              error: "invalid_arguments",
+              message: "No command specified. Run with --help for usage.",
+            }),
+          );
+        }
+        process.exit(err.exitCode || 1);
+      }
+      const cleanMessage = err.message.replace(/^error:\s*/i, "");
+      if (isJson) {
+        console.error(JSON.stringify({ error: "invalid_arguments", message: cleanMessage }));
+      } else {
+        console.error(`${style.red("error:")} ${cleanMessage}`);
+      }
+      process.exit(err.exitCode || 1);
+    }
+
     const message = err instanceof Error ? err.message : String(err);
     const code =
       err instanceof AuthRequiredError

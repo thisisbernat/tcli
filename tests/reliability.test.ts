@@ -6,8 +6,9 @@ import { ChatsClient } from "../src/api/chats";
 import { watchEvents, type WatchEvent, type WatchWebSocket } from "../src/api/realtime";
 import { waitForCdpReady } from "../src/auth/browser";
 import { SCOPES, scopeKey } from "../src/auth/scopes";
-import { AuthRequiredError, TeamsSession } from "../src/auth/session";
+import { AuthRequiredError, TeamsApiError, TeamsSession } from "../src/auth/session";
 import { TokenStore, withFileLock } from "../src/auth/store";
+import { formatRecentMessages } from "../src/format";
 
 const tempDirs: string[] = [];
 
@@ -472,6 +473,11 @@ describe("ChatsClient recent paging, channel budgets, and mentions", () => {
     expect(res.messages.some((m) => m.kind === "channel" && m.conversation === "Eng / Channel 28")).toBe(
       true,
     );
+    expect(res.truncated).toBe(true);
+    expect(res.truncation).toEqual({
+      chats_skipped: 5,
+      channels_skipped: 5,
+    });
   });
 
   test("pages past 25 messages in a busy chat using next_cursor", async () => {
@@ -577,5 +583,672 @@ describe("ChatsClient recent paging, channel budgets, and mentions", () => {
     expect(res.not_mentioned).toEqual(["Bob", "Ghost"]);
     expect(res.html).toContain("<code>@Bob</code>");
     expect(res.html).toContain('itemid="0">Ada</span>');
+  });
+
+  test("recentMessages throws when all conversation retrievals fail", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+
+    const now = Date.now();
+    session.request = (async (url: string) => {
+      if (url.includes("/users/ME/conversations?")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: {
+            conversations: [
+              {
+                id: "19:chat-a@thread.v2",
+                threadProperties: { threadType: "chat", topic: "Chat A" },
+                lastMessage: {
+                  id: String(now),
+                  originalarrivaltime: new Date(now).toISOString(),
+                  messagetype: "Text",
+                  content: "hi",
+                  imdisplayname: "Alice",
+                },
+              },
+              {
+                id: "19:chat-b@thread.v2",
+                threadProperties: { threadType: "chat", topic: "Chat B" },
+                lastMessage: {
+                  id: String(now - 1000),
+                  originalarrivaltime: new Date(now - 1000).toISOString(),
+                  messagetype: "Text",
+                  content: "hey",
+                  imdisplayname: "Bob",
+                },
+              },
+            ],
+          },
+          retryAfter: null,
+        };
+      }
+      throw new TeamsApiError(503, url, "Service Unavailable");
+    }) as TeamsSession["request"];
+
+    const client = new ChatsClient(session);
+    let caught: unknown;
+    try {
+      await client.recentMessages({ since: new Date(now - 60_000), kinds: ["chat"] });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(TeamsApiError);
+    expect((caught as TeamsApiError).status).toBe(503);
+  });
+
+  test("recentMessages returns partial results and failed_conversations when some chats fail", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+
+    const now = Date.now();
+    session.request = (async (url: string) => {
+      if (url.includes("/users/ME/conversations?")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: {
+            conversations: [
+              {
+                id: "19:good@thread.v2",
+                threadProperties: { threadType: "chat", topic: "Good Chat" },
+                lastMessage: {
+                  id: String(now),
+                  originalarrivaltime: new Date(now).toISOString(),
+                  messagetype: "Text",
+                  content: "hello",
+                  imdisplayname: "Alice",
+                },
+              },
+              {
+                id: "19:bad@thread.v2",
+                threadProperties: { threadType: "chat", topic: "Broken Chat" },
+                lastMessage: {
+                  id: String(now - 1000),
+                  originalarrivaltime: new Date(now - 1000).toISOString(),
+                  messagetype: "Text",
+                  content: "oops",
+                  imdisplayname: "Bob",
+                },
+              },
+            ],
+          },
+          retryAfter: null,
+        };
+      }
+      if (url.includes(encodeURIComponent("19:bad@thread.v2"))) {
+        throw new TeamsApiError(503, url, "Service Unavailable");
+      }
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: {
+          messages: [
+            {
+              id: String(now),
+              originalarrivaltime: new Date(now).toISOString(),
+              messagetype: "Text",
+              content: "Still works",
+              imdisplayname: "Alice",
+            },
+          ],
+        },
+        retryAfter: null,
+      };
+    }) as TeamsSession["request"];
+
+    const client = new ChatsClient(session);
+    const res = await client.recentMessages({ since: new Date(now - 60_000), kinds: ["chat"] });
+
+    expect(res.messages).toHaveLength(1);
+    expect(res.messages[0]?.text).toBe("Still works");
+    expect(res.failed_conversations).toHaveLength(1);
+    expect(res.failed_conversations?.[0]?.conversation_id).toBe("19:bad@thread.v2");
+    expect(res.failed_conversations?.[0]?.status).toBe(503);
+
+    // Terminal formatter still surfaces failure warnings even when messages array is empty
+    const formattedEmpty = formatRecentMessages([], null, false, undefined, res.failed_conversations);
+    expect(formattedEmpty).toContain("No recent messages.");
+    expect(formattedEmpty).toContain("Warning: failed to read 1 conversation(s): Broken Chat");
+  });
+
+  test("recentMessages rethrows AuthRequiredError immediately instead of treating it as partial", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+
+    const now = Date.now();
+    session.request = (async (url: string) => {
+      if (url.includes("/users/ME/conversations?")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: {
+            conversations: [
+              {
+                id: "19:ok@thread.v2",
+                threadProperties: { threadType: "chat", topic: "OK" },
+                lastMessage: {
+                  id: String(now),
+                  originalarrivaltime: new Date(now).toISOString(),
+                  messagetype: "Text",
+                  content: "hi",
+                  imdisplayname: "Alice",
+                },
+              },
+              {
+                id: "19:authfail@thread.v2",
+                threadProperties: { threadType: "chat", topic: "Expired" },
+                lastMessage: {
+                  id: String(now - 1000),
+                  originalarrivaltime: new Date(now - 1000).toISOString(),
+                  messagetype: "Text",
+                  content: "hi",
+                  imdisplayname: "Bob",
+                },
+              },
+            ],
+          },
+          retryAfter: null,
+        };
+      }
+      if (url.includes(encodeURIComponent("19:authfail@thread.v2"))) {
+        throw new AuthRequiredError("Session expired");
+      }
+      return { status: 200, headers: new Headers(), body: { messages: [] }, retryAfter: null };
+    }) as TeamsSession["request"];
+
+    const client = new ChatsClient(session);
+    await expect(
+      client.recentMessages({ since: new Date(now - 60_000), kinds: ["chat"] }),
+    ).rejects.toBeInstanceOf(AuthRequiredError);
+  });
+
+  test("recentMessages paginates cleanly at limit 200 with 201 messages", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+
+    const baseTime = Date.parse("2026-12-14T12:00:00.000Z");
+    const allMsgs = Array.from({ length: 201 }, (_, i) => {
+      const ts = baseTime - i * 1000;
+      return {
+        id: String(ts),
+        originalarrivaltime: new Date(ts).toISOString(),
+        messagetype: "Text",
+        content: `Msg #${i + 1}`,
+        imdisplayname: "Alice",
+      };
+    });
+
+    const convId = "19:busy201@thread.v2";
+    const baseUrl = "https://teams.cloud.microsoft/api/chatsvc/emea/v1/users/ME/conversations";
+
+    session.request = (async (url: string) => {
+      if (url.includes("/users/ME/conversations?")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: {
+            conversations: [
+              {
+                id: convId,
+                threadProperties: { threadType: "chat", topic: "Busy 201" },
+                lastMessage: allMsgs[0],
+              },
+            ],
+          },
+          retryAfter: null,
+        };
+      }
+      if (url.includes("page=2")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: { messages: allMsgs.slice(200) },
+          retryAfter: null,
+        };
+      }
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: {
+          messages: allMsgs.slice(0, 200),
+          _metadata: {
+            backwardLink: `${baseUrl}/${encodeURIComponent(convId)}/messages?page=2`,
+          },
+        },
+        retryAfter: null,
+      };
+    }) as TeamsSession["request"];
+
+    const client = new ChatsClient(session);
+    const since = new Date(baseTime - 300_000);
+
+    const p1 = await client.recentMessages({ since, limit: 200, kinds: ["chat"] });
+    expect(p1.messages).toHaveLength(200);
+    expect(p1.messages[0]?.text).toBe("Msg #1");
+    expect(p1.messages[199]?.text).toBe("Msg #200");
+    expect(p1.next_cursor).not.toBeNull();
+    expect(p1.truncated).toBeUndefined();
+
+    const p2 = await client.recentMessages({ cursor: p1.next_cursor!, limit: 200, kinds: ["chat"] });
+    expect(p2.messages).toHaveLength(1);
+    expect(p2.messages[0]?.text).toBe("Msg #201");
+    expect(p2.next_cursor).toBeNull();
+  });
+
+  test("recentMessages breaks cursor ties using conversation_id without skipping messages", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+
+    const sameTime = Date.parse("2026-12-14T12:00:00.000Z");
+    const sameId = String(sameTime);
+    const convA = "19:conv-a@thread.v2";
+    const convB = "19:conv-b@thread.v2";
+
+    session.request = (async (url: string) => {
+      if (url.includes("/users/ME/conversations?")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: {
+            conversations: [
+              {
+                id: convA,
+                threadProperties: { threadType: "chat", topic: "Conv A" },
+                lastMessage: {
+                  id: sameId,
+                  originalarrivaltime: new Date(sameTime).toISOString(),
+                  messagetype: "Text",
+                  content: "From A",
+                  imdisplayname: "Alice",
+                },
+              },
+              {
+                id: convB,
+                threadProperties: { threadType: "chat", topic: "Conv B" },
+                lastMessage: {
+                  id: sameId,
+                  originalarrivaltime: new Date(sameTime).toISOString(),
+                  messagetype: "Text",
+                  content: "From B",
+                  imdisplayname: "Bob",
+                },
+              },
+            ],
+          },
+          retryAfter: null,
+        };
+      }
+      if (url.includes(encodeURIComponent(convA))) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: {
+            messages: [
+              {
+                id: sameId,
+                originalarrivaltime: new Date(sameTime).toISOString(),
+                messagetype: "Text",
+                content: "From A",
+                imdisplayname: "Alice",
+              },
+            ],
+          },
+          retryAfter: null,
+        };
+      }
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: {
+          messages: [
+            {
+              id: sameId,
+              originalarrivaltime: new Date(sameTime).toISOString(),
+              messagetype: "Text",
+              content: "From B",
+              imdisplayname: "Bob",
+            },
+          ],
+        },
+        retryAfter: null,
+      };
+    }) as TeamsSession["request"];
+
+    const client = new ChatsClient(session);
+    const since = new Date(sameTime - 60_000);
+
+    const p1 = await client.recentMessages({ since, limit: 1, kinds: ["chat"] });
+    expect(p1.messages).toHaveLength(1);
+    expect(p1.messages[0]?.conversation_id).toBe(convB);
+    expect(p1.next_cursor).not.toBeNull();
+
+    const p2 = await client.recentMessages({ cursor: p1.next_cursor!, limit: 1, kinds: ["chat"] });
+    expect(p2.messages).toHaveLength(1);
+    expect(p2.messages[0]?.conversation_id).toBe(convA);
+    expect(p2.next_cursor).toBeNull();
+  });
+
+  test("recentMessages --unread excludes already-read and unknown channels", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+    session.store.updateAccount({ userId: "me-1", displayName: "Me" });
+
+    const now = Date.now();
+    const unreadChannelId = "19:chan-unread@thread.tacv2";
+    const readChannelId = "19:chan-read@thread.tacv2";
+    const unknownChannelId = "19:chan-unknown@thread.tacv2";
+
+    session.request = (async (url: string) => {
+      if (url.includes("/users/ME/conversations?")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: {
+            conversations: [
+              {
+                id: unreadChannelId,
+                threadProperties: { threadType: "topic" },
+                properties: { consumptionhorizon: `${now - 10_000};0;0` },
+                lastMessage: {
+                  id: String(now),
+                  originalarrivaltime: new Date(now).toISOString(),
+                  from: "https://emea.ng.msg.teams.microsoft.com/v1/users/ME/contacts/8:orgid:other-1",
+                  messagetype: "Text",
+                  content: "Unread channel post",
+                  imdisplayname: "Carol",
+                },
+              },
+              {
+                id: readChannelId,
+                threadProperties: { threadType: "topic" },
+                properties: { consumptionhorizon: `${now + 5_000};0;0` },
+                lastMessage: {
+                  id: String(now),
+                  originalarrivaltime: new Date(now).toISOString(),
+                  from: "https://emea.ng.msg.teams.microsoft.com/v1/users/ME/contacts/8:orgid:other-2",
+                  messagetype: "Text",
+                  content: "Already read post",
+                  imdisplayname: "Dave",
+                },
+              },
+            ],
+          },
+          retryAfter: null,
+        };
+      }
+      if (url.includes("graph.microsoft.com/v1.0/me/joinedTeams")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: { value: [{ id: "team-1", displayName: "Eng" }] },
+          retryAfter: null,
+        };
+      }
+      if (url.includes("/teams/team-1/channels")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: {
+            value: [
+              { id: unreadChannelId, displayName: "Unread" },
+              { id: readChannelId, displayName: "Read" },
+              { id: unknownChannelId, displayName: "Unknown" },
+            ],
+          },
+          retryAfter: null,
+        };
+      }
+      if (url.includes(encodeURIComponent(unreadChannelId))) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: {
+            messages: [
+              {
+                id: String(now),
+                originalarrivaltime: new Date(now).toISOString(),
+                messagetype: "Text",
+                content: "Unread channel post",
+                imdisplayname: "Carol",
+              },
+            ],
+          },
+          retryAfter: null,
+        };
+      }
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: {
+          messages: [
+            {
+              id: String(now),
+              originalarrivaltime: new Date(now).toISOString(),
+              messagetype: "Text",
+              content: "Should not appear when --unread is set",
+              imdisplayname: "Dave",
+            },
+          ],
+        },
+        retryAfter: null,
+      };
+    }) as TeamsSession["request"];
+
+    const client = new ChatsClient(session);
+    const res = await client.recentMessages({
+      since: new Date(now - 60_000),
+      unreadOnly: true,
+      kinds: ["channel"],
+    });
+
+    expect(res.messages).toHaveLength(1);
+    expect(res.messages[0]?.conversation_id).toBe(unreadChannelId);
+    expect(res.messages[0]?.text).toBe("Unread channel post");
+  });
+
+  test("sendMessage refuses to send standalone message when quote-reply target cannot be retrieved", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+    session.store.updateAccount({ userId: "me-1", displayName: "Me" });
+
+    let postAttempted = false;
+    session.request = (async (url: string, _scope: unknown, init?: { method?: string }) => {
+      if (init?.method === "POST") {
+        postAttempted = true;
+      }
+      throw new TeamsApiError(404, url, "Not Found");
+    }) as TeamsSession["request"];
+
+    const client = new ChatsClient(session);
+    let caught: unknown;
+    try {
+      await client.sendMessage({
+        conversationId: "19:abc@thread.v2",
+        text: "Yes, go ahead",
+        replyToMessageId: "1700000000000",
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(TeamsApiError);
+    expect((caught as TeamsApiError).status).toBe(404);
+    expect((caught as Error).message).toContain("Refusing to send as a standalone message");
+    expect(postAttempted).toBe(false);
+  });
+
+  test("sendMessage refuses quote-reply when target message lacks sender metadata", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+    session.store.updateAccount({ userId: "me-1", displayName: "Me" });
+
+    let postAttempted = false;
+    session.request = (async (_url: string, _scope: unknown, init?: { method?: string }) => {
+      if (init?.method === "POST") {
+        postAttempted = true;
+      }
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: { id: "1700000000000", content: "orphan" },
+        retryAfter: null,
+      };
+    }) as TeamsSession["request"];
+
+    const client = new ChatsClient(session);
+    await expect(
+      client.sendMessage({
+        conversationId: "19:abc@thread.v2",
+        text: "Yes",
+        replyToMessageId: "1700000000000",
+      }),
+    ).rejects.toThrow("missing sender metadata");
+    expect(postAttempted).toBe(false);
+  });
+
+  test("sendMessage dry-run validates images and includes attachment preview metadata", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+    session.store.updateAccount({ userId: "me-1", displayName: "Me" });
+
+    const client = new ChatsClient(session);
+
+    // Invalid image bytes rejected on dry-run
+    await expect(
+      client.sendMessage({
+        conversationId: "19:abc@thread.v2",
+        text: "Chart attached",
+        images: [{ bytes: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]), filename: "bad.png" }],
+        dryRun: true,
+      }),
+    ).rejects.toThrow("valid PNG, JPEG, GIF, or WebP");
+
+    // Empty image rejected on dry-run
+    await expect(
+      client.sendMessage({
+        conversationId: "19:abc@thread.v2",
+        text: "Empty attached",
+        images: [{ bytes: new Uint8Array(0), filename: "empty.png" }],
+        dryRun: true,
+      }),
+    ).rejects.toThrow("Image size must be between");
+
+    // Valid PNG header accepted on dry-run with metadata + preview HTML
+    const pngBytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const res = await client.sendMessage({
+      conversationId: "19:abc@thread.v2",
+      text: "Chart attached",
+      images: [{ bytes: pngBytes, filename: "chart.png" }],
+      dryRun: true,
+    });
+
+    expect(res.dry_run).toBe(true);
+    expect(res.images_uploaded).toBe(0);
+    expect(res.images).toEqual([{ filename: "chart.png", mime_type: "image/png", bytes: 12 }]);
+    expect(res.html).toContain('src="dry-run://chart.png"');
+  });
+
+  test("sendMessage constructs blockquote and qtdMsgs when quote-reply target succeeds", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+    session.store.updateAccount({ userId: "me-1", displayName: "Me" });
+
+    let postedBody: Record<string, unknown> | undefined;
+    session.request = (async (_url: string, _scope: unknown, init?: { method?: string; body?: unknown }) => {
+      if (init?.method === "POST") {
+        postedBody = init.body as Record<string, unknown>;
+        return {
+          status: 201,
+          headers: new Headers(),
+          body: { OriginalArrivalTime: 1700000001000 },
+          retryAfter: null,
+        };
+      }
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: {
+          id: "1700000000000",
+          originalarrivaltime: "2026-12-14T10:00:00.000Z",
+          from: "https://emea.ng.msg.teams.microsoft.com/v1/users/ME/contacts/8:orgid:alice-1",
+          imdisplayname: "Alice",
+          messagetype: "Text",
+          content: "Should we ship?",
+        },
+        retryAfter: null,
+      };
+    }) as TeamsSession["request"];
+
+    const client = new ChatsClient(session);
+    const res = await client.sendMessage({
+      conversationId: "19:abc@thread.v2",
+      text: "Yes, go ahead",
+      replyToMessageId: "1700000000000",
+    });
+
+    expect(res.message_id).toBe("1700000001000");
+    expect(String(postedBody?.content)).toContain('<blockquote itemscope="" itemtype="http://schema.skype.com/Reply"');
+    const props = postedBody?.properties as Record<string, unknown>;
+    const qtd = JSON.parse(String(props.qtdMsgs)) as Array<{ messageId: string; sender: string }>;
+    expect(qtd).toHaveLength(1);
+    expect(qtd[0]?.messageId).toBe("1700000000000");
+    expect(qtd[0]?.sender).toBe("8:orgid:alice-1");
+  });
+
+  test("recentMessages reports conversation_list_capped when >80 chats exist", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+
+    const now = Date.now();
+    const rawConversations = Array.from({ length: 85 }, (_, i) => ({
+      id: `19:chat-${i}@thread.v2`,
+      threadProperties: { threadType: "chat", topic: `Chat ${i}` },
+      lastMessage: {
+        id: String(now - i * 1000),
+        originalarrivaltime: new Date(now - i * 1000).toISOString(),
+        messagetype: "Text",
+        content: `msg ${i}`,
+        imdisplayname: "Alice",
+      },
+    }));
+
+    session.request = (async (url: string) => {
+      if (url.includes("/users/ME/conversations?")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          body: { conversations: rawConversations },
+          retryAfter: null,
+        };
+      }
+      return { status: 200, headers: new Headers(), body: { messages: [] }, retryAfter: null };
+    }) as TeamsSession["request"];
+
+    const client = new ChatsClient(session);
+    const res = await client.recentMessages({
+      since: new Date(now - 3_600_000),
+      kinds: ["chat"],
+    });
+
+    expect(res.truncated).toBe(true);
+    expect(res.truncation).toEqual({
+      conversation_list_capped: true,
+      chats_skipped: 55,
+    });
   });
 });

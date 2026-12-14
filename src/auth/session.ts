@@ -34,9 +34,9 @@ export class TeamsApiError extends Error {
   readonly url: string;
   readonly body: unknown;
 
-  constructor(status: number, url: string, body: unknown) {
+  constructor(status: number, url: string, body: unknown, messageOverride?: string) {
     const detail = extractErrorMessage(body);
-    super(`Teams API error HTTP ${status} (${url})${detail ? `: ${detail}` : ""}`);
+    super(messageOverride ?? `Teams API error HTTP ${status} (${url})${detail ? `: ${detail}` : ""}`);
     this.name = "TeamsApiError";
     this.status = status;
     this.url = url;

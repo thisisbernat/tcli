@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { SCOPES } from "../auth/scopes";
-import type { TeamsSession } from "../auth/session";
-import { AmsClient } from "./ams";
+import { AuthRequiredError, TeamsApiError, type TeamsSession } from "../auth/session";
+import { AmsClient, validateImageUpload } from "./ams";
 import { allReactionKeysForInput, reactionKeyForInput } from "./emotions";
 import { GraphClient } from "./graph";
 import {
@@ -49,6 +49,29 @@ export interface RecentMessageItem extends MessageView {
   kind: "chat" | "channel" | "meeting";
 }
 
+export interface RecentConversationFailure {
+  conversation_id: string;
+  conversation: string;
+  kind: "chat" | "channel" | "meeting";
+  error: string;
+  status?: number;
+}
+
+export interface RecentTruncationInfo {
+  conversation_list_capped?: boolean;
+  chats_skipped?: number;
+  channels_skipped?: number;
+  message_pages_capped?: boolean;
+}
+
+export interface RecentMessagesResult {
+  messages: RecentMessageItem[];
+  next_cursor: string | null;
+  truncated?: boolean;
+  truncation?: RecentTruncationInfo;
+  failed_conversations?: RecentConversationFailure[];
+}
+
 export interface ChatMemberInfo {
   user_id: string;
   display_name: string;
@@ -73,6 +96,7 @@ export interface SendMessageResult {
   mentions: Array<{ user_id: string; name: string }>;
   not_mentioned?: string[];
   images_uploaded: number;
+  images?: Array<{ filename: string; mime_type: string; bytes: number }>;
 }
 
 interface RawConversation {
@@ -263,6 +287,44 @@ function isChannelId(conversationId: string): boolean {
   return conversationId.endsWith("@thread.tacv2") || conversationId.endsWith("@thread.skype");
 }
 
+function compareStrings(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function compareRecentKey(
+  a: { timeMs: number; messageId: string; conversationId: string },
+  b: { timeMs: number; messageId: string; conversationId: string },
+): number {
+  if (a.timeMs !== b.timeMs) return a.timeMs - b.timeMs;
+  const msgCmp = compareStrings(a.messageId, b.messageId);
+  if (msgCmp !== 0) return msgCmp;
+  return compareStrings(a.conversationId, b.conversationId);
+}
+
+function summarizeAllFailuresError(
+  label: string,
+  count: number,
+  errors: unknown[],
+): Error {
+  if (errors.length === 1 && errors[0] instanceof Error) {
+    return errors[0];
+  }
+  const first = errors[0];
+  const firstMsg = first instanceof Error ? first.message : String(first);
+  const apiErrors = errors.filter((e): e is TeamsApiError => e instanceof TeamsApiError);
+  const msg = `Failed to retrieve ${label} from all ${count} targets (first error: ${firstMsg})`;
+  if (
+    apiErrors.length === errors.length &&
+    apiErrors.length > 0 &&
+    apiErrors.every((e) => e.status === apiErrors[0]!.status)
+  ) {
+    return new TeamsApiError(apiErrors[0]!.status, apiErrors[0]!.url, apiErrors[0]!.body, msg);
+  }
+  return new Error(msg);
+}
+
 export class ChatsClient {
   private readonly graph: GraphClient;
   private readonly ams: AmsClient;
@@ -300,7 +362,12 @@ export class ChatsClient {
 
   private async listConversationsInternal(
     opts: { limit?: number; unreadOnly?: boolean } = {},
-  ): Promise<{ chats: ChatSummary[]; channelActivityMs: Map<string, number> }> {
+  ): Promise<{
+    chats: ChatSummary[];
+    channelActivityMs: Map<string, number>;
+    channelUnread: Map<string, boolean>;
+    truncated: boolean;
+  }> {
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
     const baseUrl = await this.conversationsBaseUrl();
     const myAccount = this.session.store.getAccount();
@@ -308,10 +375,13 @@ export class ChatsClient {
 
     const chats: ChatSummary[] = [];
     const channelActivityMs = new Map<string, number>();
+    const channelUnread = new Map<string, boolean>();
     let url: string | null = `${baseUrl}?${VIEW}&pageSize=${Math.min(Math.max(limit * 2, 50), 200)}`;
     let pages = 0;
+    const maxPages = 5;
+    let truncated = false;
 
-    while (url && chats.length < limit && pages < 5) {
+    while (url && chats.length < limit && pages < maxPages) {
       pages++;
       const currentUrl: string = url;
       const res = await this.session.request<{
@@ -330,18 +400,6 @@ export class ChatsClient {
           (typeof props.lastimreceivedtime === "string" ? props.lastimreceivedtime : undefined);
         const lastMsgMs = lastMsgTime ? Date.parse(lastMsgTime) : 0;
 
-        if (id && isChannelId(id) && Number.isFinite(lastMsgMs) && lastMsgMs > 0) {
-          const prev = channelActivityMs.get(id) ?? 0;
-          if (lastMsgMs > prev) channelActivityMs.set(id, lastMsgMs);
-        }
-
-        if (chats.length >= limit) continue;
-        const kind = classifyChat(conv);
-        if (!kind) continue;
-
-        const tp = (conv.threadProperties ?? {}) as Record<string, unknown>;
-        if (props.isemptyconversation === "True" || props.isHidden === "true") continue;
-
         const readHorizonMs = parseConsumptionHorizonMs(props);
         const lastSenderId = extractUserIdFromMri(lastMsg?.from);
         const isFromMe = Boolean(
@@ -353,7 +411,28 @@ export class ChatsClient {
             (readHorizonMs === null || lastMsgMs > readHorizonMs),
         );
 
+        if (id && isChannelId(id) && Number.isFinite(lastMsgMs) && lastMsgMs > 0) {
+          const prev = channelActivityMs.get(id) ?? 0;
+          if (lastMsgMs > prev) {
+            channelActivityMs.set(id, lastMsgMs);
+            channelUnread.set(id, unread);
+          } else if (lastMsgMs === prev && unread) {
+            channelUnread.set(id, true);
+          }
+        }
+
+        const kind = classifyChat(conv);
+        if (!kind) continue;
+
+        const tp = (conv.threadProperties ?? {}) as Record<string, unknown>;
+        if (props.isemptyconversation === "True" || props.isHidden === "true") continue;
+
         if (opts.unreadOnly && !unread) continue;
+
+        if (chats.length >= limit) {
+          truncated = true;
+          continue;
+        }
 
         const topic =
           (typeof tp.topic === "string" && tp.topic.trim()) ||
@@ -386,7 +465,11 @@ export class ChatsClient {
 
       const next = res.body?._metadata?.backwardLink;
       const safeNext = next ? safeConversationsPageUrl(baseUrl, next) : null;
-      url = safeNext && safeNext !== currentUrl && list.length > 0 ? safeNext : null;
+      const hasNextPage = Boolean(safeNext && safeNext !== currentUrl && list.length > 0);
+      if (hasNextPage && (chats.length >= limit || pages >= maxPages)) {
+        truncated = true;
+      }
+      url = hasNextPage ? safeNext : null;
     }
 
     // Best-effort resolve missing 1:1 titles via CSA chat aggregator (bounded to top 15 unnamed chats)
@@ -418,7 +501,7 @@ export class ChatsClient {
       return tb - ta;
     });
 
-    return { chats: chats.slice(0, limit), channelActivityMs };
+    return { chats: chats.slice(0, limit), channelActivityMs, channelUnread, truncated };
   }
 
   async getChatAggregatorInfo(
@@ -455,7 +538,10 @@ export class ChatsClient {
     };
   }
 
-  async listChannels(opts: { teamFilter?: string } = {}): Promise<ChannelSummary[]> {
+  private async listChannelsInternal(opts: { teamFilter?: string } = {}): Promise<{
+    channels: ChannelSummary[];
+    failedTeams: RecentConversationFailure[];
+  }> {
     const teams = await this.graph.joinedTeams();
     const filter = opts.teamFilter?.trim().toLowerCase();
     const matchingTeams = filter
@@ -464,6 +550,9 @@ export class ChatsClient {
             t.id.toLowerCase() === filter || t.displayName.toLowerCase().includes(filter),
         )
       : teams;
+
+    const failedTeams: RecentConversationFailure[] = [];
+    const rawErrors: unknown[] = [];
 
     const results = await Promise.all(
       matchingTeams.map(async (team) => {
@@ -476,13 +565,33 @@ export class ChatsClient {
             channel: ch.displayName,
             ...(ch.membershipType ? { membership_type: ch.membershipType } : {}),
           }));
-        } catch {
+        } catch (err) {
+          if (err instanceof AuthRequiredError) {
+            throw err;
+          }
+          rawErrors.push(err);
+          failedTeams.push({
+            conversation_id: team.id,
+            conversation: team.displayName,
+            kind: "channel",
+            error: err instanceof Error ? err.message : String(err),
+            ...(err instanceof TeamsApiError ? { status: err.status } : {}),
+          });
           return [];
         }
       }),
     );
 
-    return results.flat();
+    if (matchingTeams.length > 0 && failedTeams.length === matchingTeams.length) {
+      throw summarizeAllFailuresError("channels", matchingTeams.length, rawErrors);
+    }
+
+    return { channels: results.flat(), failedTeams };
+  }
+
+  async listChannels(opts: { teamFilter?: string } = {}): Promise<ChannelSummary[]> {
+    const { channels } = await this.listChannelsInternal(opts);
+    return channels;
   }
 
   async readMessages(opts: {
@@ -493,8 +602,25 @@ export class ChatsClient {
     sinceMs?: number;
     beforeTimeMs?: number;
     beforeCursorMessageId?: string;
+    beforeCursorConversationId?: string;
   }): Promise<{ conversation_id: string; messages: MessageView[]; truncated?: boolean }> {
-    const limit = Math.max(1, Math.min(opts.limit ?? 30, 200));
+    return this.readMessagesInternal(opts, 200);
+  }
+
+  private async readMessagesInternal(
+    opts: {
+      conversationId: string;
+      limit?: number;
+      beforeMessageId?: string;
+      threadRootId?: string;
+      sinceMs?: number;
+      beforeTimeMs?: number;
+      beforeCursorMessageId?: string;
+      beforeCursorConversationId?: string;
+    },
+    maxLimit: number,
+  ): Promise<{ conversation_id: string; messages: MessageView[]; truncated?: boolean }> {
+    const limit = Math.max(1, Math.min(opts.limit ?? 30, maxLimit));
     const baseUrl = await this.conversationsBaseUrl();
     const myUserId = this.session.store.getAccount().userId;
     const isChannel = isChannelId(opts.conversationId);
@@ -553,13 +679,31 @@ export class ChatsClient {
           continue;
         }
         if (opts.beforeTimeMs !== undefined && Number.isFinite(msgMs)) {
-          if (msgMs > opts.beforeTimeMs) continue;
           if (
-            msgMs === opts.beforeTimeMs &&
-            opts.beforeCursorMessageId &&
-            id.localeCompare(opts.beforeCursorMessageId) >= 0
+            opts.beforeCursorMessageId !== undefined &&
+            opts.beforeCursorConversationId !== undefined
           ) {
-            continue;
+            if (
+              compareRecentKey(
+                { timeMs: msgMs, messageId: id, conversationId: opts.conversationId },
+                {
+                  timeMs: opts.beforeTimeMs,
+                  messageId: opts.beforeCursorMessageId,
+                  conversationId: opts.beforeCursorConversationId,
+                },
+              ) >= 0
+            ) {
+              continue;
+            }
+          } else {
+            if (msgMs > opts.beforeTimeMs) continue;
+            if (
+              msgMs === opts.beforeTimeMs &&
+              opts.beforeCursorMessageId &&
+              compareStrings(id, opts.beforeCursorMessageId) >= 0
+            ) {
+              continue;
+            }
           }
         }
         collected.push(m);
@@ -583,10 +727,14 @@ export class ChatsClient {
       url = next;
     }
 
-    // Parse and return oldest-first
+    // Parse and return oldest-first (deterministic tie-break on message_id)
     const parsed = collected
       .map((m) => parseChatsvcMessage(m, { myUserId, isChannel }))
-      .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+      .sort((a, b) => {
+        const diff = Date.parse(a.time) - Date.parse(b.time);
+        if (diff !== 0) return diff;
+        return compareStrings(a.message_id, b.message_id);
+      });
 
     const trimmed = parsed.slice(Math.max(0, parsed.length - limit));
     return {
@@ -602,11 +750,9 @@ export class ChatsClient {
     unreadOnly?: boolean;
     kinds?: Array<"chat" | "channel" | "meeting">;
     cursor?: string;
-  } = {}): Promise<{
-    messages: RecentMessageItem[];
-    next_cursor: string | null;
-    truncated?: boolean;
-  }> {
+    maxChatCandidates?: number;
+    maxChannelCandidates?: number;
+  } = {}): Promise<RecentMessagesResult> {
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
     const cursorData = opts.cursor ? decodeRecentCursor(opts.cursor) : null;
     const since = cursorData
@@ -621,26 +767,42 @@ export class ChatsClient {
       isChannel: boolean;
     }
 
-    const MAX_CHAT_CANDIDATES = 25;
-    const MAX_CHANNEL_CANDIDATES = 25;
+    const maxChatCandidates = Math.max(1, opts.maxChatCandidates ?? 25);
+    const maxChannelCandidates = Math.max(1, opts.maxChannelCandidates ?? 25);
 
     const chatCandidates: Candidate[] = [];
     const channelCandidates: Candidate[] = [];
     let channelActivityMs = new Map<string, number>();
+    let channelUnread = new Map<string, boolean>();
+    let conversationListCapped = false;
+    let chatsSkipped = 0;
+    let channelsSkipped = 0;
+    const failedConversations: RecentConversationFailure[] = [];
+    const rawCandidateErrors: unknown[] = [];
 
     if (wanted.has("chat") || wanted.has("meeting") || wanted.has("channel")) {
-      const { chats, channelActivityMs: activity } = await this.listConversationsInternal({
+      const {
+        chats,
+        channelActivityMs: activity,
+        channelUnread: unreadMap,
+        truncated: listTruncated,
+      } = await this.listConversationsInternal({
         limit: 80,
         unreadOnly: opts.unreadOnly,
       });
       channelActivityMs = activity;
+      channelUnread = unreadMap;
+      conversationListCapped = listTruncated;
 
       if (wanted.has("chat") || wanted.has("meeting")) {
         for (const chat of chats) {
-          if (chatCandidates.length >= MAX_CHAT_CANDIDATES) break;
           const k: "chat" | "meeting" = chat.kind === "meeting" ? "meeting" : "chat";
           if (!wanted.has(k)) continue;
           if (chat.last_message_at && Date.parse(chat.last_message_at) < since.getTime()) {
+            continue;
+          }
+          if (chatCandidates.length >= maxChatCandidates) {
+            chatsSkipped++;
             continue;
           }
           chatCandidates.push({ id: chat.id, title: chat.title, kind: k, isChannel: false });
@@ -649,15 +811,25 @@ export class ChatsClient {
     }
 
     if (wanted.has("channel")) {
-      const channels = await this.listChannels();
+      const { channels, failedTeams } = await this.listChannelsInternal();
+      failedConversations.push(...failedTeams);
+
       const sortedChannels = [...channels]
         .filter((ch) => {
           const lastMs = channelActivityMs.get(ch.id);
+          if (opts.unreadOnly) {
+            if (channelUnread.get(ch.id) !== true) return false;
+            return lastMs !== undefined && lastMs >= since.getTime();
+          }
           return lastMs === undefined || lastMs >= since.getTime();
         })
         .sort((a, b) => (channelActivityMs.get(b.id) ?? 0) - (channelActivityMs.get(a.id) ?? 0));
 
-      for (const ch of sortedChannels.slice(0, MAX_CHANNEL_CANDIDATES)) {
+      if (sortedChannels.length > maxChannelCandidates) {
+        channelsSkipped = sortedChannels.length - maxChannelCandidates;
+      }
+
+      for (const ch of sortedChannels.slice(0, maxChannelCandidates)) {
         channelCandidates.push({
           id: ch.id,
           title: `${ch.team} / ${ch.channel}`,
@@ -669,9 +841,10 @@ export class ChatsClient {
 
     // Separate budgets ensure active chats never starve channels.
     const candidates = [...chatCandidates, ...channelCandidates];
-    const perConversationLimit = Math.min(limit + 1, 200);
+    // Allow internal +1 lookahead even when limit is 200 so pagination can detect a 201st message.
+    const perConversationLimit = limit + 1;
     const allItems: RecentMessageItem[] = [];
-    let truncated = false;
+    let messagePagesCapped = false;
     const concurrency = 5;
 
     for (let i = 0; i < candidates.length; i += concurrency) {
@@ -679,23 +852,28 @@ export class ChatsClient {
       const batch = await Promise.all(
         slice.map(async (c) => {
           try {
-            const { messages, truncated: convTruncated } = await this.readMessages({
-              conversationId: c.id,
-              limit: perConversationLimit,
-              sinceMs: since.getTime(),
-              beforeTimeMs: cursorData?.timeMs,
-              beforeCursorMessageId: cursorData?.messageId,
-            });
-            if (convTruncated) truncated = true;
+            const { messages, truncated: convTruncated } = await this.readMessagesInternal(
+              {
+                conversationId: c.id,
+                limit: perConversationLimit,
+                sinceMs: since.getTime(),
+                beforeTimeMs: cursorData?.timeMs,
+                beforeCursorMessageId: cursorData?.messageId,
+                beforeCursorConversationId: cursorData?.conversationId,
+              },
+              perConversationLimit,
+            );
+            if (convTruncated) messagePagesCapped = true;
             return messages
               .filter((m) => {
                 const ms = Date.parse(m.time);
                 if (ms < since.getTime()) return false;
                 if (cursorData) {
-                  if (ms > cursorData.timeMs) return false;
                   if (
-                    ms === cursorData.timeMs &&
-                    m.message_id.localeCompare(cursorData.messageId) >= 0
+                    compareRecentKey(
+                      { timeMs: ms, messageId: m.message_id, conversationId: c.id },
+                      cursorData,
+                    ) >= 0
                   ) {
                     return false;
                   }
@@ -708,7 +886,18 @@ export class ChatsClient {
                 kind: c.kind,
                 ...m,
               }));
-          } catch {
+          } catch (err) {
+            if (err instanceof AuthRequiredError) {
+              throw err;
+            }
+            rawCandidateErrors.push(err);
+            failedConversations.push({
+              conversation_id: c.id,
+              conversation: c.title,
+              kind: c.kind,
+              error: err instanceof Error ? err.message : String(err),
+              ...(err instanceof TeamsApiError ? { status: err.status } : {}),
+            });
             return [];
           }
         }),
@@ -716,12 +905,17 @@ export class ChatsClient {
       for (const list of batch) allItems.push(...list);
     }
 
-    // Newest first
-    allItems.sort((a, b) => {
-      const diff = Date.parse(b.time) - Date.parse(a.time);
-      if (diff !== 0) return diff;
-      return b.message_id.localeCompare(a.message_id);
-    });
+    if (candidates.length > 0 && rawCandidateErrors.length === candidates.length) {
+      throw summarizeAllFailuresError("messages", candidates.length, rawCandidateErrors);
+    }
+
+    // Newest first with deterministic tie-breaking: time -> message_id -> conversation_id
+    allItems.sort((a, b) =>
+      compareRecentKey(
+        { timeMs: Date.parse(b.time), messageId: b.message_id, conversationId: b.conversation_id },
+        { timeMs: Date.parse(a.time), messageId: a.message_id, conversationId: a.conversation_id },
+      ),
+    );
 
     const hasMore = allItems.length > limit;
     const page = allItems.slice(0, limit);
@@ -736,10 +930,18 @@ export class ChatsClient {
           })
         : null;
 
+    const truncation: RecentTruncationInfo = {};
+    if (conversationListCapped) truncation.conversation_list_capped = true;
+    if (chatsSkipped > 0) truncation.chats_skipped = chatsSkipped;
+    if (channelsSkipped > 0) truncation.channels_skipped = channelsSkipped;
+    if (messagePagesCapped) truncation.message_pages_capped = true;
+    const truncated = Object.keys(truncation).length > 0;
+
     return {
       messages: page,
       next_cursor: nextCursor,
-      ...(truncated ? { truncated: true } : {}),
+      ...(truncated ? { truncated: true, truncation } : {}),
+      ...(failedConversations.length > 0 ? { failed_conversations: failedConversations } : {}),
     };
   }
 
@@ -752,6 +954,12 @@ export class ChatsClient {
     if (opts.subject && (!isChannel || opts.replyToMessageId)) {
       throw new Error("--subject is only valid for a new top-level channel post");
     }
+
+    const imageList = opts.images ?? [];
+    if (imageList.length > 4) {
+      throw new Error("At most 4 images can be attached per message");
+    }
+    const validatedImages = imageList.map((img) => validateImageUpload(img.bytes, img.filename));
 
     const baseUrl = await this.conversationsBaseUrl();
     const me = await this.ensureMyIdentity();
@@ -811,42 +1019,61 @@ export class ChatsClient {
       if (isChannel) {
         targetConversation = `${opts.conversationId};messageid=${opts.replyToMessageId}`;
       } else {
+        let raw: RawChatsvcMessage;
         try {
           const msgUrl = `${baseUrl}/${encodeComponent(opts.conversationId)}/messages/${encodeComponent(opts.replyToMessageId)}?${VIEW}`;
           const msgRes = await this.session.request<RawChatsvcMessage>(msgUrl, SCOPES.ic3);
-          const raw = msgRes.body;
-          const parsed = parseChatsvcMessage(raw);
-          const senderMri = raw.from?.includes("/")
-            ? raw.from.slice(raw.from.lastIndexOf("/") + 1)
-            : raw.from || (parsed.sender_id ? `8:orgid:${parsed.sender_id}` : "");
-          const timeMs = Date.parse(parsed.time) || Date.now();
-          if (senderMri && parsed.sender) {
-            quoteHtml =
-              `<blockquote itemscope="" itemtype="${REPLY_ITEMTYPE}" itemid="${escapeHtml(opts.replyToMessageId)}">` +
-              `<strong itemprop="mri" itemid="${escapeHtml(senderMri)}">${escapeHtml(parsed.sender)}</strong>` +
-              `<span itemprop="time" itemid="${timeMs}"></span>` +
-              `<p itemprop="preview">${escapeHtml(parsed.text.slice(0, 200))}</p>` +
-              `</blockquote>`;
-            quotedMsgs.push({
-              messageId: opts.replyToMessageId,
-              sender: senderMri,
-              time: timeMs,
-            });
+          raw = msgRes.body;
+        } catch (err) {
+          if (err instanceof AuthRequiredError) {
+            throw err;
           }
-        } catch {
-          // If fetching the quoted message fails, send without blockquote
+          const detail = err instanceof Error ? err.message : String(err);
+          const msg = `Failed to load message ${opts.replyToMessageId} for --reply-to (${detail}). Refusing to send as a standalone message.`;
+          if (err instanceof TeamsApiError) {
+            throw new TeamsApiError(err.status, err.url, err.body, msg);
+          }
+          throw new Error(msg);
         }
+
+        if (!raw || typeof raw !== "object" || raw.properties?.deletetime) {
+          throw new Error(
+            `Cannot quote-reply to message ${opts.replyToMessageId}: original message is missing or deleted. Refusing to send as a standalone message.`,
+          );
+        }
+
+        const parsed = parseChatsvcMessage(raw);
+        const senderMri = raw.from?.includes("/")
+          ? raw.from.slice(raw.from.lastIndexOf("/") + 1)
+          : raw.from || (parsed.sender_id ? `8:orgid:${parsed.sender_id}` : "");
+        if (!senderMri || !parsed.sender) {
+          throw new Error(
+            `Cannot quote-reply to message ${opts.replyToMessageId}: original message is missing sender metadata. Refusing to send as a standalone message.`,
+          );
+        }
+
+        const timeMs = Date.parse(parsed.time) || Date.now();
+        quoteHtml =
+          `<blockquote itemscope="" itemtype="${REPLY_ITEMTYPE}" itemid="${escapeHtml(opts.replyToMessageId)}">` +
+          `<strong itemprop="mri" itemid="${escapeHtml(senderMri)}">${escapeHtml(parsed.sender)}</strong>` +
+          `<span itemprop="time" itemid="${timeMs}"></span>` +
+          `<p itemprop="preview">${escapeHtml(parsed.text.slice(0, 200))}</p>` +
+          `</blockquote>`;
+        quotedMsgs.push({
+          messageId: opts.replyToMessageId,
+          sender: senderMri,
+          time: timeMs,
+        });
       }
     }
 
-    // Upload inline images via AMS (unless dry-run)
-    const imageList = opts.images ?? [];
-    if (imageList.length > 4) {
-      throw new Error("At most 4 images can be attached per message");
-    }
-
+    // Upload inline images via AMS (or include placeholders in dry-run preview)
     const amsRefs: string[] = [];
-    if (!opts.dryRun && imageList.length > 0) {
+    if (opts.dryRun) {
+      for (const img of validatedImages) {
+        html += `<p><img itemtype="${AMS_IMAGE_ITEMTYPE}" itemscope="" src="dry-run://${encodeComponent(img.filename)}" alt="${escapeHtml(img.filename)}"></p>`;
+      }
+    } else if (imageList.length > 0) {
       for (const img of imageList) {
         const uploaded = await this.ams.uploadImage(targetConversation, img.bytes, img.filename);
         amsRefs.push(uploaded.objectId);
@@ -868,6 +1095,15 @@ export class ChatsClient {
       properties.subject = opts.subject.trim();
     }
 
+    const imageMeta =
+      validatedImages.length > 0
+        ? validatedImages.map((img) => ({
+            filename: img.filename,
+            mime_type: img.mimeType,
+            bytes: img.bytes,
+          }))
+        : undefined;
+
     if (opts.dryRun) {
       return {
         conversation_id: targetConversation,
@@ -876,6 +1112,7 @@ export class ChatsClient {
         mentions: appliedMentions.map((m) => ({ user_id: m.userId, name: m.name })),
         ...(notMentioned.length > 0 ? { not_mentioned: notMentioned } : {}),
         images_uploaded: 0,
+        ...(imageMeta ? { images: imageMeta } : {}),
       };
     }
 
