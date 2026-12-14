@@ -2,6 +2,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { Command } from "commander";
+import pkg from "../package.json" with { type: "json" };
 import { CalendarClient } from "./api/calendar";
 import { ChatsClient } from "./api/chats";
 import { GraphClient } from "./api/graph";
@@ -78,7 +79,7 @@ const program = new Command();
 program
   .name("tcli")
   .description("Microsoft Teams CLI powered by Teams web MSAL tokens")
-  .version("0.1.0")
+  .version(pkg.version)
   .option("--json", "Output machine-readable JSON")
   .option("--tenant <id>", "Target tenant ID (for guest organizations)")
   .option("--endpoint <url>", "Connect to an existing browser CDP endpoint (e.g. http://127.0.0.1:9222)")

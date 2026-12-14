@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to release (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            bun_target: bun-darwin-arm64
+            os: macos-latest
+            run_smoke: true
+            codesign: true
+          - target: darwin-x64
+            bun_target: bun-darwin-x64
+            os: macos-latest
+            run_smoke: false
+            codesign: true
+          - target: linux-x64
+            bun_target: bun-linux-x64
+            os: ubuntu-latest
+            run_smoke: true
+            codesign: false
+          - target: linux-arm64
+            bun_target: bun-linux-arm64
+            os: ubuntu-24.04-arm
+            run_smoke: true
+            codesign: false
+
+    steps:
+      - name: Resolve tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun test
+
+      - name: Compile standalone binary
+        shell: bash
+        run: |
+          mkdir -p release-stage
+          bun build src/cli.ts --compile --target=${{ matrix.bun_target }} --outfile release-stage/tcli
+          chmod +x release-stage/tcli
+
+      - name: Ad-hoc sign macOS binary
+        if: matrix.codesign
+        shell: bash
+        run: |
+          codesign --force --sign - release-stage/tcli
+          codesign -v release-stage/tcli
+
+      - name: Smoke test binary
+        if: matrix.run_smoke
+        shell: bash
+        run: |
+          ./release-stage/tcli --version
+          ./release-stage/tcli --help >/dev/null
+
+      - name: Package tarball
+        shell: bash
+        run: |
+          ARCHIVE="tcli-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          tar -czf "${ARCHIVE}" -C release-stage tcli
+          echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
+        id: pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: ${{ steps.pkg.outputs.archive }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate checksums
+        shell: bash
+        working-directory: artifacts
+        run: |
+          sha256sum tcli-*.tar.gz | sort -k2 > checksums.txt
+          cat checksums.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" artifacts/tcli-*.tar.gz artifacts/checksums.txt --clobber
+          else
+            gh release create "${TAG}" artifacts/tcli-*.tar.gz artifacts/checksums.txt \
+              --title "${TAG}" \
+              --generate-notes
+          fi
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Update Homebrew tap (when HOMEBREW_TAP_TOKEN is configured)
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "${TAP_TOKEN}" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN not set; skipping automatic homebrew-tap update."
+            exit 0
+          fi
+          TAG="${{ steps.meta.outputs.tag }}"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/thisisbernat/homebrew-tap.git" tap-repo
+          mkdir -p tap-repo/Formula
+          bun run scripts/render-formula.ts "${TAG}" artifacts/checksums.txt > tap-repo/Formula/tcli.rb
+          cd tap-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/tcli.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "tcli ${TAG#v}"
+            git push origin main
+          fi

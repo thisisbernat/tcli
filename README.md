@@ -11,9 +11,19 @@ Microsoft Teams CLI built with TypeScript on Bun. No Azure app registration or t
 3. An in-page script reads MSAL entries from `localStorage` (unsealing AES-GCM + HKDF encrypted entries using the cookie), refreshes tokens via `login.microsoftonline.com/{tenant}/oauth2/v2.0/token`, and caches short-lived Bearer tokens locally (`~/.config/tcli/tokens.json`, `0600`).
 4. Subsequent CLI commands call Teams APIs directly (Graph, IC3 chatsvc, CSA, Spaces, Substrate search, AMS, SharePoint, Trouter WebSocket) with zero browser startup. When a token expires, `tcli` refreshes it silently in headless Chromium (or connects to an already-running browser via `--endpoint`).
 
-## Install & Build
+## Install
 
-Requires [Bun](https://bun.sh) and a Chromium-based browser (Chrome, Edge, Brave, Chromium, Vivaldi, or Arc).
+Requires a Chromium-based browser (Chrome, Edge, Brave, Chromium, Vivaldi, or Arc).
+
+### Homebrew (macOS & Linux)
+
+```bash
+brew install thisisbernat/tap/tcli
+```
+
+### From source (Bun)
+
+Requires [Bun](https://bun.sh):
 
 ```bash
 bun install
