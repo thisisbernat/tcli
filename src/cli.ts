@@ -1,0 +1,732 @@
+#!/usr/bin/env bun
+import { readFileSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
+import { Command } from "commander";
+import { CalendarClient } from "./api/calendar";
+import { ChatsClient } from "./api/chats";
+import { GraphClient } from "./api/graph";
+import { watchEvents } from "./api/realtime";
+import { SearchClient, type SearchScope } from "./api/search";
+import { TranscriptsClient } from "./api/transcripts";
+import { resolveScopeAlias } from "./auth/scopes";
+import { AuthRequiredError, TeamsApiError, TeamsSession } from "./auth/session";
+import {
+  formatAvailability,
+  formatChannels,
+  formatChats,
+  formatLocalTime,
+  formatMeetings,
+  formatMessages,
+  formatRecentMessages,
+  formatSearchResults,
+  formatTranscript,
+  formatWatchEvent,
+  parseSinceOrDate,
+  printJson,
+  style,
+} from "./format";
+
+interface GlobalOptions {
+  json?: boolean;
+  tenant?: string;
+  endpoint?: string;
+  browser?: string;
+  profile?: string;
+  verbose?: boolean;
+}
+
+function makeSession(cmd: Command): { session: TeamsSession; opts: GlobalOptions } {
+  const opts = cmd.optsWithGlobals<GlobalOptions>();
+  const session = new TeamsSession({
+    endpoint: opts.endpoint,
+    browserPath: opts.browser,
+    profileDir: opts.profile,
+    tenant: opts.tenant,
+    verbose: opts.verbose,
+  });
+  return { session, opts };
+}
+
+function collectList(value: string, previous: string[]): string[] {
+  return [...previous, value];
+}
+
+function parseMentionArg(raw: string): { userId: string; name: string } {
+  // Format: "<userId>:<Display Name>" (note: MRI may contain colons like 8:orgid:<guid>:<Name>)
+  const idx = raw.lastIndexOf(":");
+  if (idx <= 0 || idx === raw.length - 1) {
+    throw new Error(
+      `Invalid --mention "${raw}". Expected "<user_id>:<Display Name>", e.g. "00000000-0000-0000-0000-000000000000:Jane Doe".`,
+    );
+  }
+  return {
+    userId: raw.slice(0, idx).trim(),
+    name: raw.slice(idx + 1).trim(),
+  };
+}
+
+async function readStdinText(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+const program = new Command();
+
+program
+  .name("tcli")
+  .description("Microsoft Teams CLI powered by Teams web MSAL tokens")
+  .version("0.1.0")
+  .option("--json", "Output machine-readable JSON")
+  .option("--tenant <id>", "Target tenant ID (for guest organizations)")
+  .option("--endpoint <url>", "Connect to an existing browser CDP endpoint (e.g. http://127.0.0.1:9222)")
+  .option("--browser <path>", "Path to Chromium-based browser executable")
+  .option("--profile <dir>", "Override browser profile directory")
+  .option("-v, --verbose", "Print debug logs to stderr");
+
+// ─── auth ─────────────────────────────────────────────────────────────────────
+
+const authCmd = program.command("auth").description("Manage Microsoft Teams web authentication");
+
+authCmd
+  .command("login")
+  .description("Sign in to Microsoft Teams via browser and cache MSAL session")
+  .option("--timeout <seconds>", "Sign-in timeout in seconds", "300")
+  .action(async function (this: Command, cmdOpts: { timeout: string }) {
+    const { session, opts } = makeSession(this);
+    const timeoutMs = Math.max(15, Number.parseInt(cmdOpts.timeout, 10) || 300) * 1000;
+    const result = await session.login({
+      timeoutMs,
+      onStatus: (msg) => {
+        if (!opts.json) console.error(msg);
+      },
+    });
+    if (opts.json) {
+      printJson({
+        signed_in: true,
+        account: result.account,
+        region: result.authz?.region ?? null,
+        trouter_host: result.authz?.trouterHost ?? null,
+        tokens_cached: result.tokenCount,
+      });
+    } else {
+      const who = result.account.displayName || result.account.email || result.account.homeAccountId || "account";
+      console.log(style.green(`Signed in as ${style.bold(who)}`));
+      if (result.account.homeTenantId) {
+        console.log(`  tenant: ${result.account.homeTenantId}`);
+      }
+      if (result.authz?.region) {
+        console.log(`  region: ${result.authz.region}`);
+      }
+      console.log(`  cached: ${result.tokenCount} token scopes in ${session.store.tokensPath}`);
+    }
+  });
+
+authCmd
+  .command("status")
+  .description("Show authentication status and cached token health")
+  .action(async function (this: Command) {
+    const { session, opts } = makeSession(this);
+    const account = session.store.getAccount();
+    const hasProfile = session.store.hasProfile();
+    const tokens = session.store.getAllTokens();
+    const now = Date.now();
+    const tokenSummary = Object.entries(tokens).map(([key, entry]) => ({
+      scope: key,
+      expires_at: new Date(entry.expiresAt).toISOString(),
+      valid: entry.expiresAt > now + 120_000,
+    }));
+    const authz = session.store.getAuthz(session.tenant, 0);
+
+    if (opts.json) {
+      printJson({
+        has_profile: hasProfile,
+        profile_dir: session.store.profileDir,
+        tokens_path: session.store.tokensPath,
+        account,
+        region: authz?.region ?? null,
+        trouter_host: authz?.trouterHost ?? null,
+        tokens: tokenSummary,
+      });
+      return;
+    }
+
+    console.log(`${style.bold("Profile:")} ${hasProfile ? style.green("present") : style.yellow("not initialized")} (${session.store.profileDir})`);
+    if (account.displayName || account.email) {
+      console.log(`${style.bold("Account:")} ${account.displayName ?? ""}${account.email ? ` <${account.email}>` : ""}`);
+    }
+    if (account.homeTenantId) {
+      console.log(`${style.bold("Tenant:")}  ${account.homeTenantId}`);
+    }
+    if (authz?.region) {
+      console.log(`${style.bold("Region:")}  ${authz.region}${authz.trouterHost ? ` (${authz.trouterHost})` : ""}`);
+    }
+    if (tokenSummary.length === 0) {
+      console.log(style.dim("No cached access tokens. Run `tcli auth login`."));
+    } else {
+      console.log(style.bold("Cached tokens:"));
+      for (const t of tokenSummary) {
+        const badge = t.valid ? style.green("valid") : style.yellow("expired");
+        console.log(`  ${badge}  ${t.scope}  ${style.dim(`exp ${formatLocalTime(t.expires_at)}`)}`);
+      }
+    }
+  });
+
+authCmd
+  .command("token")
+  .description("Print a fresh Bearer token for a Microsoft resource (graph, ic3, csa, spaces, calendar, substrate, presence, or https:// URL)")
+  .argument("[resource]", "Token resource alias or URL", "graph")
+  .option("--force-refresh", "Force refresh from MSAL refresh token")
+  .action(async function (
+    this: Command,
+    resource: string,
+    cmdOpts: { forceRefresh?: boolean },
+  ) {
+    const { session, opts } = makeSession(this);
+    const scope = resolveScopeAlias(resource);
+    const token = await session.getToken(scope, { forceRefresh: cmdOpts.forceRefresh });
+    if (opts.json) {
+      printJson({ resource: scope.resource, scope: scope.name, token });
+    } else {
+      console.log(token);
+    }
+  });
+
+authCmd
+  .command("logout")
+  .description("Clear cached access tokens (and optionally delete the browser profile)")
+  .option("--purge-profile", "Also delete the saved browser sign-in profile")
+  .action(async function (this: Command, cmdOpts: { purgeProfile?: boolean }) {
+    const { session, opts } = makeSession(this);
+    session.store.clearTokens();
+    if (cmdOpts.purgeProfile) {
+      session.store.purgeProfile();
+    }
+    if (opts.json) {
+      printJson({ logged_out: true, purged_profile: Boolean(cmdOpts.purgeProfile) });
+    } else {
+      console.log(
+        cmdOpts.purgeProfile
+          ? "Cleared cached tokens and deleted browser profile."
+          : "Cleared cached tokens. Pass --purge-profile to also remove the browser sign-in profile.",
+      );
+    }
+  });
+
+// ─── me ───────────────────────────────────────────────────────────────────────
+
+program
+  .command("me")
+  .description("Show the currently signed-in Microsoft Teams user")
+  .action(async function (this: Command) {
+    const { session, opts } = makeSession(this);
+    const me = await new GraphClient(session).me();
+    if (opts.json) {
+      printJson(me);
+    } else {
+      console.log(`${style.bold(me.displayName || "(no name)")} ${style.dim(`(${me.id})`)}`);
+      if (me.mail || me.userPrincipalName) {
+        console.log(`  ${me.mail || me.userPrincipalName}`);
+      }
+    }
+  });
+
+// ─── chats & channels ─────────────────────────────────────────────────────────
+
+program
+  .command("chats")
+  .description("List Teams chats (1:1, group, and meeting chats), newest activity first")
+  .option("-l, --limit <n>", "Maximum number of chats (1-200)", "50")
+  .option("--unread", "Only show unread chats")
+  .action(async function (this: Command, cmdOpts: { limit: string; unread?: boolean }) {
+    const { session, opts } = makeSession(this);
+    const chats = await new ChatsClient(session).listChats({
+      limit: Number.parseInt(cmdOpts.limit, 10) || 50,
+      unreadOnly: cmdOpts.unread,
+    });
+    if (opts.json) {
+      printJson({ chats });
+    } else {
+      console.log(formatChats(chats));
+    }
+  });
+
+program
+  .command("channels")
+  .description("List joined Teams channels")
+  .option("--team <name-or-id>", "Filter by team name substring or team id")
+  .action(async function (this: Command, cmdOpts: { team?: string }) {
+    const { session, opts } = makeSession(this);
+    const channels = await new ChatsClient(session).listChannels({
+      teamFilter: cmdOpts.team,
+    });
+    if (opts.json) {
+      printJson({ channels });
+    } else {
+      console.log(formatChannels(channels));
+    }
+  });
+
+// ─── read & recent ────────────────────────────────────────────────────────────
+
+program
+  .command("read")
+  .description("Read messages from a chat or channel, oldest first")
+  .argument("<conversation-id>", "Chat or channel conversation ID")
+  .option("-l, --limit <n>", "Number of messages to return (1-200)", "30")
+  .option("--before <message-id>", "Return only messages older than this message ID")
+  .option("--thread <root-id>", "Read one channel thread (root message ID)")
+  .action(async function (
+    this: Command,
+    conversationId: string,
+    cmdOpts: { limit: string; before?: string; thread?: string },
+  ) {
+    const { session, opts } = makeSession(this);
+    const result = await new ChatsClient(session).readMessages({
+      conversationId,
+      limit: Number.parseInt(cmdOpts.limit, 10) || 30,
+      beforeMessageId: cmdOpts.before,
+      threadRootId: cmdOpts.thread,
+    });
+    if (opts.json) {
+      printJson(result);
+    } else {
+      console.log(formatMessages(result.messages));
+    }
+  });
+
+program
+  .command("recent")
+  .description("Show newest messages across chats, channels, and meetings")
+  .option("--since <time>", "ISO 8601 timestamp or relative duration (e.g. 24h, 7d, 30m)", "24h")
+  .option("-l, --limit <n>", "Number of messages to return (1-200)", "50")
+  .option("--unread", "Only include unread chats")
+  .option("--kind <kinds>", "Comma-separated kinds: chat,channel,meeting")
+  .option("--cursor <cursor>", "Pagination cursor from a previous call")
+  .action(async function (
+    this: Command,
+    cmdOpts: { since: string; limit: string; unread?: boolean; kind?: string; cursor?: string },
+  ) {
+    const { session, opts } = makeSession(this);
+    const kinds = cmdOpts.kind
+      ? cmdOpts.kind
+          .split(",")
+          .map((k) => k.trim().toLowerCase())
+          .filter((k): k is "chat" | "channel" | "meeting" =>
+            k === "chat" || k === "channel" || k === "meeting",
+          )
+      : undefined;
+    const result = await new ChatsClient(session).recentMessages({
+      since: cmdOpts.cursor ? undefined : parseSinceOrDate(cmdOpts.since, "past"),
+      limit: Number.parseInt(cmdOpts.limit, 10) || 50,
+      unreadOnly: cmdOpts.unread,
+      kinds,
+      cursor: cmdOpts.cursor,
+    });
+    if (opts.json) {
+      printJson(result);
+    } else {
+      console.log(formatRecentMessages(result.messages, result.next_cursor));
+    }
+  });
+
+// ─── search ───────────────────────────────────────────────────────────────────
+
+program
+  .command("search")
+  .description("Search Teams messages, people, chats, channels, and files via Substrate Search")
+  .argument("<query>", "Search query text")
+  .option("-s, --scope <scope>", "Search scope: messages, all, people, chats, channels, files", "messages")
+  .option("--in <conversation-id>", "Restrict message search to one chat/conversation ID")
+  .option("--from <user-id-or-mri>", "Filter messages by sender user ID or MRI")
+  .option("--mentions-me", "Only messages mentioning you")
+  .option("--has-attachment", "Only messages with attachments")
+  .option("-l, --limit <n>", "Maximum results (1-100)", "20")
+  .option("--offset <n>", "Result offset for pagination", "0")
+  .action(async function (
+    this: Command,
+    query: string,
+    cmdOpts: {
+      scope: string;
+      in?: string;
+      from?: string;
+      mentionsMe?: boolean;
+      hasAttachment?: boolean;
+      limit: string;
+      offset: string;
+    },
+  ) {
+    const { session, opts } = makeSession(this);
+    const validScopes: SearchScope[] = ["messages", "all", "people", "chats", "channels", "files"];
+    const scope = cmdOpts.scope.toLowerCase() as SearchScope;
+    if (!validScopes.includes(scope)) {
+      throw new Error(`Invalid --scope "${cmdOpts.scope}". Use one of: ${validScopes.join(", ")}`);
+    }
+    const result = await new SearchClient(session).search({
+      query,
+      scope,
+      inChat: cmdOpts.in,
+      fromMri: cmdOpts.from,
+      mentionsMe: cmdOpts.mentionsMe,
+      hasAttachment: cmdOpts.hasAttachment,
+      limit: Number.parseInt(cmdOpts.limit, 10) || 20,
+      offset: Number.parseInt(cmdOpts.offset, 10) || 0,
+    });
+    if (opts.json) {
+      printJson(result);
+    } else {
+      console.log(formatSearchResults(result));
+    }
+  });
+
+// ─── send & react & image ─────────────────────────────────────────────────────
+
+program
+  .command("send")
+  .description("Send a Markdown message to a chat or channel (pass '-' or pipe stdin to read message text)")
+  .argument("<conversation-id>", "Target chat or channel conversation ID")
+  .argument("[text]", "Message text (Markdown supported; omit or pass '-' to read stdin)")
+  .option("--reply-to <message-id>", "Reply to a message (channel thread reply or chat quote-reply)")
+  .option("--subject <title>", "Subject for a new channel post")
+  .option("--mention <user_id:Name>", "Explicit @mention (repeatable)", collectList, [])
+  .option("--image <path>", "Attach an inline image file (png/jpeg/gif/webp, max 4 MB, repeatable up to 4)", collectList, [])
+  .option("--dry-run", "Render HTML & resolve mentions without sending")
+  .action(async function (
+    this: Command,
+    conversationId: string,
+    textArg: string | undefined,
+    cmdOpts: {
+      replyTo?: string;
+      subject?: string;
+      mention: string[];
+      image: string[];
+      dryRun?: boolean;
+    },
+  ) {
+    const { session, opts } = makeSession(this);
+    let text = textArg;
+    if (!text || text === "-") {
+      if (process.stdin.isTTY && !text) {
+        throw new Error("Provide message text as an argument or pipe it via stdin.");
+      }
+      text = await readStdinText();
+    }
+
+    const mentions = cmdOpts.mention.map(parseMentionArg);
+    const images = cmdOpts.image.map((filePath) => ({
+      bytes: new Uint8Array(readFileSync(filePath)),
+      filename: basename(filePath),
+    }));
+
+    const result = await new ChatsClient(session).sendMessage({
+      conversationId,
+      text,
+      replyToMessageId: cmdOpts.replyTo,
+      subject: cmdOpts.subject,
+      mentions,
+      images,
+      dryRun: cmdOpts.dryRun,
+    });
+
+    if (opts.json) {
+      printJson(result);
+    } else if (result.dry_run) {
+      console.log(style.yellow("Dry run (not sent):"));
+      console.log(`  target: ${result.conversation_id}`);
+      console.log(`  html:   ${result.html}`);
+      if (result.mentions.length > 0) {
+        console.log(`  mentions: ${result.mentions.map((m) => `@${m.name} (${m.user_id})`).join(", ")}`);
+      }
+    } else {
+      console.log(
+        `${style.green("Sent")} ${style.cyan(result.conversation_id)}` +
+          (result.message_id ? ` ${style.dim(`#${result.message_id}`)}` : ""),
+      );
+    }
+  });
+
+program
+  .command("react")
+  .description("Add or remove an emoji reaction on a message")
+  .argument("<conversation-id>", "Chat or channel conversation ID")
+  .argument("<message-id>", "Message ID to react to")
+  .argument("<emoji>", "Emoji (e.g. 👍, ❤️, 🎉) or Teams emotion key (e.g. like, heart)")
+  .option("--remove", "Remove the reaction instead of adding it")
+  .option("--thread <root-id>", "Channel thread root message ID (when reacting to a channel reply)")
+  .action(async function (
+    this: Command,
+    conversationId: string,
+    messageId: string,
+    emoji: string,
+    cmdOpts: { remove?: boolean; thread?: string },
+  ) {
+    const { session, opts } = makeSession(this);
+    const client = new ChatsClient(session);
+    if (cmdOpts.remove) {
+      const res = await client.removeReaction({
+        conversationId,
+        messageId,
+        emoji,
+        threadRootId: cmdOpts.thread,
+      });
+      if (opts.json) printJson(res);
+      else console.log(`Removed reaction ${emoji} (${res.removed_keys.join(", ")}) from #${messageId}`);
+    } else {
+      const res = await client.addReaction({
+        conversationId,
+        messageId,
+        emoji,
+        threadRootId: cmdOpts.thread,
+      });
+      if (opts.json) printJson(res);
+      else console.log(`Reacted with ${emoji} (${res.key}) on #${messageId}`);
+    }
+  });
+
+program
+  .command("image")
+  .description("Download an inline image, GIF, or sticker from a message")
+  .argument("<conversation-id>", "Chat or channel conversation ID")
+  .argument("<message-id>", "Message ID containing the image")
+  .argument("<image-id>", "image_id from `tcli read` or `tcli recent`")
+  .option("-o, --output <path>", "Write image bytes to file")
+  .option("--thread <root-id>", "Channel thread root message ID")
+  .action(async function (
+    this: Command,
+    conversationId: string,
+    messageId: string,
+    imageId: string,
+    cmdOpts: { output?: string; thread?: string },
+  ) {
+    const { session, opts } = makeSession(this);
+    const img = await new ChatsClient(session).getMessageImage({
+      conversationId,
+      messageId,
+      imageId,
+      threadRootId: cmdOpts.thread,
+    });
+
+    if (cmdOpts.output) {
+      writeFileSync(cmdOpts.output, img.bytes);
+      if (opts.json) {
+        printJson({
+          image_id: img.image_id,
+          kind: img.kind,
+          content_type: img.contentType,
+          bytes: img.bytes.byteLength,
+          path: cmdOpts.output,
+        });
+      } else {
+        console.log(`Saved ${img.bytes.byteLength} bytes (${img.contentType}) to ${cmdOpts.output}`);
+      }
+      return;
+    }
+
+    if (opts.json) {
+      printJson({
+        image_id: img.image_id,
+        kind: img.kind,
+        ...(img.alt ? { alt: img.alt } : {}),
+        content_type: img.contentType,
+        bytes: img.bytes.byteLength,
+        data_base64: Buffer.from(img.bytes).toString("base64"),
+      });
+    } else {
+      const ext = img.contentType.split("/")[1]?.split(";")[0] || "bin";
+      const defaultPath = `${imageId.replace(/[^A-Za-z0-9._-]/g, "_")}.${ext}`;
+      writeFileSync(defaultPath, img.bytes);
+      console.log(`Saved ${img.bytes.byteLength} bytes (${img.contentType}) to ${defaultPath}`);
+    }
+  });
+
+// ─── watch (realtime Trouter) ─────────────────────────────────────────────────
+
+program
+  .command("watch")
+  .description("Stream realtime Teams events (messages, edits, typing, presence) over Trouter")
+  .option("--conversation <id>", "Only emit events for one conversation ID")
+  .option("--timeout <seconds>", "Stop after this many seconds")
+  .option("--once", "Exit after the first matching event")
+  .option("--raw", "Include raw Trouter payload (with --json)")
+  .action(async function (
+    this: Command,
+    cmdOpts: { conversation?: string; timeout?: string; once?: boolean; raw?: boolean },
+  ) {
+    const { session, opts } = makeSession(this);
+    const ac = new AbortController();
+    const onSig = () => ac.abort();
+    process.once("SIGINT", onSig);
+    process.once("SIGTERM", onSig);
+
+    try {
+      await watchEvents(session, {
+        conversationId: cmdOpts.conversation,
+        timeoutSeconds: cmdOpts.timeout ? Number.parseInt(cmdOpts.timeout, 10) : undefined,
+        once: cmdOpts.once,
+        includeRaw: cmdOpts.raw,
+        signal: ac.signal,
+        onStatus: (msg) => {
+          if (!opts.json) console.error(style.dim(msg));
+        },
+        onEvent: (ev) => {
+          if (opts.json) {
+            console.log(JSON.stringify(ev));
+          } else {
+            console.log(formatWatchEvent(ev));
+          }
+        },
+      });
+    } finally {
+      process.off("SIGINT", onSig);
+      process.off("SIGTERM", onSig);
+    }
+  });
+
+// ─── calendar: meetings, availability, create-meeting, transcript ─────────────
+
+program
+  .command("meetings")
+  .description("List Teams/Outlook calendar meetings in a time window")
+  .option("--start <iso>", "Window start (ISO 8601; defaults to start of today UTC)")
+  .option("--end <iso>", "Window end (ISO 8601; defaults to start + --days)")
+  .option("--days <n>", "Number of days from start when --end is omitted (max 62)", "7")
+  .action(async function (
+    this: Command,
+    cmdOpts: { start?: string; end?: string; days: string },
+  ) {
+    const { session, opts } = makeSession(this);
+    const start = cmdOpts.start ? parseSinceOrDate(cmdOpts.start, "future") : undefined;
+    let end: Date | undefined;
+    if (cmdOpts.end) {
+      end = parseSinceOrDate(cmdOpts.end, "future");
+    } else if (cmdOpts.days) {
+      const days = Math.max(1, Math.min(Number.parseInt(cmdOpts.days, 10) || 7, 62));
+      const base =
+        start ??
+        new Date(
+          Date.UTC(
+            new Date().getUTCFullYear(),
+            new Date().getUTCMonth(),
+            new Date().getUTCDate(),
+            0,
+            0,
+            0,
+          ),
+        );
+      end = new Date(base.getTime() + days * 86_400_000);
+    }
+
+    const meetings = await new CalendarClient(session).listMeetings({ start, end });
+    if (opts.json) {
+      printJson({ meetings });
+    } else {
+      console.log(formatMeetings(meetings));
+    }
+  });
+
+program
+  .command("availability")
+  .description("Check free/busy availability for one or more email addresses")
+  .argument("<emails...>", "Attendee email addresses (up to 20)")
+  .requiredOption("--start <iso>", "Window start (ISO 8601)")
+  .requiredOption("--end <iso>", "Window end (ISO 8601, at most 14 days after start)")
+  .action(async function (
+    this: Command,
+    emails: string[],
+    cmdOpts: { start: string; end: string },
+  ) {
+    const { session, opts } = makeSession(this);
+    const people = await new CalendarClient(session).findAvailability({
+      attendees: emails,
+      start: parseSinceOrDate(cmdOpts.start, "future"),
+      end: parseSinceOrDate(cmdOpts.end, "future"),
+    });
+    if (opts.json) {
+      printJson({ people });
+    } else {
+      console.log(formatAvailability(people));
+    }
+  });
+
+program
+  .command("create-meeting")
+  .description("Create a Microsoft Teams meeting in your calendar and invite attendees")
+  .requiredOption("--subject <title>", "Meeting title")
+  .requiredOption("--start <iso>", "Start time (ISO 8601)")
+  .requiredOption("--end <iso>", "End time (ISO 8601)")
+  .requiredOption("--attendee <email>", "Attendee email address (repeatable)", collectList, [])
+  .option("--description <text>", "Agenda or description")
+  .option("--dry-run", "Show meeting payload without creating")
+  .action(async function (
+    this: Command,
+    cmdOpts: {
+      subject: string;
+      start: string;
+      end: string;
+      attendee: string[];
+      description?: string;
+      dryRun?: boolean;
+    },
+  ) {
+    const { session, opts } = makeSession(this);
+    const result = await new CalendarClient(session).createMeeting({
+      subject: cmdOpts.subject,
+      start: parseSinceOrDate(cmdOpts.start, "future"),
+      end: parseSinceOrDate(cmdOpts.end, "future"),
+      attendees: cmdOpts.attendee,
+      description: cmdOpts.description,
+      dryRun: cmdOpts.dryRun,
+    });
+    if (opts.json) {
+      printJson(result);
+    } else if (result.dry_run) {
+      console.log(style.yellow("Dry run (meeting not created):"));
+      printJson(result.payload);
+    } else {
+      console.log(style.green("Meeting created."));
+      if (result.id) console.log(`  id:   ${result.id}`);
+      if (result.join_url) console.log(`  join: ${result.join_url}`);
+    }
+  });
+
+program
+  .command("transcript")
+  .description("Fetch the recording transcript of a meeting by its meeting_chat_id")
+  .argument("<meeting-chat-id>", "Meeting chat ID (from `tcli meetings` or `tcli chats`)")
+  .action(async function (this: Command, meetingChatId: string) {
+    const { session, opts } = makeSession(this);
+    const transcript = await new TranscriptsClient(session).getTranscript(meetingChatId);
+    if (opts.json) {
+      printJson(transcript);
+    } else {
+      console.log(formatTranscript(transcript));
+    }
+  });
+
+// ─── main ─────────────────────────────────────────────────────────────────────
+
+async function main(): Promise<void> {
+  try {
+    await program.parseAsync(process.argv);
+  } catch (err) {
+    const isJson = process.argv.includes("--json");
+    const message = err instanceof Error ? err.message : String(err);
+    const code =
+      err instanceof AuthRequiredError
+        ? "auth_required"
+        : err instanceof TeamsApiError
+          ? `http_${err.status}`
+          : "error";
+
+    if (isJson) {
+      console.error(JSON.stringify({ error: code, message }));
+    } else {
+      console.error(`${style.red("error:")} ${message}`);
+    }
+    process.exit(1);
+  }
+}
+
+await main();

@@ -1,0 +1,30 @@
+{
+  "name": "tcli",
+  "version": "0.1.0",
+  "description": "Microsoft Teams CLI using Teams web MSAL tokens",
+  "license": "MIT",
+  "homepage": "https://github.com/thisisbernat/tcli#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thisisbernat/tcli.git"
+  },
+  "type": "module",
+  "bin": {
+    "tcli": "./src/cli.ts"
+  },
+  "scripts": {
+    "dev": "bun run src/cli.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "sync:emotions": "bun run scripts/sync-emotions.ts",
+    "build": "bun build src/cli.ts --compile --outfile dist/tcli",
+    "install:local": "bun run build && mkdir -p ~/.local/bin && cp dist/tcli ~/.local/bin/tcli"
+  },
+  "dependencies": {
+    "commander": "^13.1.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^5.8.0"
+  }
+}

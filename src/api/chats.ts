@@ -1,0 +1,934 @@
+import { randomBytes } from "node:crypto";
+import { SCOPES } from "../auth/scopes";
+import type { TeamsSession } from "../auth/session";
+import { AmsClient } from "./ams";
+import { allReactionKeysForInput, reactionKeyForInput } from "./emotions";
+import { GraphClient } from "./graph";
+import {
+  applyChatsvcMentions,
+  escapeHtml,
+  markdownToTeamsHtml,
+  type OutgoingMention,
+} from "./markdown";
+import {
+  extractUserIdFromMri,
+  isDisplayableMessage,
+  parseChatsvcMessage,
+  type MessageView,
+  type RawChatsvcMessage,
+} from "./message-parser";
+
+const VIEW = "view=msnp24Equivalent";
+const AMS_IMAGE_ITEMTYPE = "http://schema.skype.com/AMSImage";
+const REPLY_ITEMTYPE = "http://schema.skype.com/Reply";
+const PROXY_HOSTS = new Set(["teams.cloud.microsoft", "teams.microsoft.com"]);
+const REGIONAL_HOST_SUFFIX = ".msg.teams.microsoft.com";
+
+export type ChatKind = "oneOnOne" | "group" | "meeting" | "notes";
+
+export interface ChatSummary {
+  id: string;
+  title: string;
+  kind: ChatKind;
+  last_message_at?: string;
+  last_message_preview?: string;
+  unread: boolean;
+}
+
+export interface ChannelSummary {
+  id: string;
+  team_id: string;
+  team: string;
+  channel: string;
+  membership_type?: string;
+}
+
+export interface RecentMessageItem extends MessageView {
+  conversation_id: string;
+  conversation: string;
+  kind: "chat" | "channel" | "meeting";
+}
+
+export interface ChatMemberInfo {
+  user_id: string;
+  display_name: string;
+  email?: string;
+}
+
+export interface SendMessageOptions {
+  conversationId: string;
+  text: string;
+  replyToMessageId?: string;
+  subject?: string;
+  mentions?: Array<{ userId: string; name: string }>;
+  images?: Array<{ bytes: Uint8Array; filename: string }>;
+  dryRun?: boolean;
+}
+
+export interface SendMessageResult {
+  conversation_id: string;
+  message_id?: string;
+  dry_run?: boolean;
+  html?: string;
+  mentions: Array<{ user_id: string; name: string }>;
+  not_mentioned?: string[];
+  images_uploaded: number;
+}
+
+interface RawConversation {
+  id?: string;
+  type?: string;
+  threadProperties?: Record<string, unknown>;
+  properties?: Record<string, unknown>;
+  lastMessage?: RawChatsvcMessage;
+  [key: string]: unknown;
+}
+
+export function encodeComponent(value: string): string {
+  return encodeURIComponent(value);
+}
+
+export function newClientMessageId(): string {
+  const buf = randomBytes(8);
+  const first = buf.readUInt32BE(0);
+  const second = buf.readUInt32BE(4);
+  return `${first}${second}`.slice(0, 19);
+}
+
+/**
+ * Safely rewrites a chatsvc `backwardLink` onto the canonical proxy base URL,
+ * preventing token exfiltration or path traversal.
+ */
+export function safeOlderPageUrl(
+  conversationsBaseUrl: string,
+  conversationId: string,
+  link: string,
+): string | null {
+  if (/[\s\\\x00-\x1f]/.test(link)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(link);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" || parsed.port || parsed.username || parsed.password) {
+    return null;
+  }
+
+  const rawPath = link.split("://")[1]?.split(/[?#]/)[0] ?? "";
+  for (const seg of rawPath.split("/")) {
+    let decodedOnce = seg;
+    let decodedTwice = seg;
+    try {
+      decodedOnce = decodeURIComponent(seg);
+      decodedTwice = decodeURIComponent(decodedOnce);
+    } catch {
+      return null;
+    }
+    for (const form of [seg, decodedOnce, decodedTwice]) {
+      if (form === "." || form === ".." || form.includes("\\")) return null;
+    }
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  let tail: string[] | null = null;
+
+  if (PROXY_HOSTS.has(host)) {
+    if (segments[0] === "api" && segments[1] === "chatsvc" && segments[2] && segments[3] === "v1") {
+      tail = segments.slice(4);
+    }
+  } else if (host.length > REGIONAL_HOST_SUFFIX.length && host.endsWith(REGIONAL_HOST_SUFFIX)) {
+    if (segments[0] === "v1") {
+      tail = segments.slice(1);
+    }
+  }
+  if (!tail || tail.length !== 5) return null;
+  if (
+    tail[0] !== "users" ||
+    tail[1]!.toLowerCase() !== "me" ||
+    tail[2] !== "conversations" ||
+    tail[4] !== "messages"
+  ) {
+    return null;
+  }
+  let named: string;
+  try {
+    named = decodeURIComponent(tail[3]!);
+  } catch {
+    return null;
+  }
+  if (named !== conversationId) return null;
+
+  let query = parsed.search.replace(/^\?/, "");
+  const hasView = query
+    .split("&")
+    .some((pair) => pair.split("=")[0]?.toLowerCase() === "view");
+  if (!hasView) {
+    query = query ? `${query}&${VIEW}` : VIEW;
+  }
+  return `${conversationsBaseUrl}/${encodeComponent(conversationId)}/messages?${query}`;
+}
+
+function dedupeNewestVersions(messages: RawChatsvcMessage[]): RawChatsvcMessage[] {
+  const kept: RawChatsvcMessage[] = [];
+  const positions = new Map<string, number>();
+  const changeMs = (m: RawChatsvcMessage): number => {
+    const v = Number(m.version ?? m.id ?? 0);
+    return Number.isFinite(v) ? v : 0;
+  };
+  for (const m of messages) {
+    const id = m.id !== undefined ? String(m.id) : "";
+    if (!id) {
+      kept.push(m);
+      continue;
+    }
+    const existing = positions.get(id);
+    if (existing !== undefined) {
+      if (changeMs(m) > changeMs(kept[existing]!)) {
+        kept[existing] = m;
+      }
+    } else {
+      positions.set(id, kept.length);
+      kept.push(m);
+    }
+  }
+  return kept;
+}
+
+function parseConsumptionHorizonMs(props?: Record<string, unknown>): number | null {
+  const raw = props?.consumptionhorizon;
+  if (typeof raw !== "string" || !raw) return null;
+  // Format: "<lastReadMs>;<timestampMs>;<clientMessageId>"
+  const first = raw.split(";")[0];
+  const ms = Number(first);
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+function classifyChat(conv: RawConversation): ChatKind | null {
+  const id = conv.id ?? "";
+  if (!id) return null;
+  if (id === "48:notes") return "notes";
+  // Skip system pseudo-threads (48:notifications, 48:calllogs, 48:annotations, etc.)
+  if (id.startsWith("48:")) return null;
+  // Skip channel threads (they end in @thread.tacv2 or @thread.skype with threadType space/topic)
+  const tp = conv.threadProperties ?? {};
+  const threadType = String(tp.threadType ?? "").toLowerCase();
+  if (threadType === "space" || threadType === "topic" || id.endsWith("@thread.tacv2")) {
+    return null;
+  }
+  if (threadType === "meeting" || id.startsWith("19:meeting_")) return "meeting";
+  if (id.endsWith("@unq.gbl.spaces") || threadType === "chat") {
+    const isOneOnOne =
+      id.endsWith("@unq.gbl.spaces") ||
+      String(tp.productThreadType ?? "").toLowerCase() === "oneonone" ||
+      String(tp.isOneOnOne ?? "").toLowerCase() === "true";
+    return isOneOnOne ? "oneOnOne" : "group";
+  }
+  if (id.startsWith("19:")) return "group";
+  return null;
+}
+
+function isChannelId(conversationId: string): boolean {
+  return conversationId.endsWith("@thread.tacv2") || conversationId.endsWith("@thread.skype");
+}
+
+export class ChatsClient {
+  private readonly graph: GraphClient;
+  private readonly ams: AmsClient;
+
+  constructor(private readonly session: TeamsSession) {
+    this.graph = new GraphClient(session);
+    this.ams = new AmsClient(session);
+  }
+
+  private async conversationsBaseUrl(): Promise<string> {
+    const region = await this.session.getRegion();
+    return `https://teams.cloud.microsoft/api/chatsvc/${region}/v1/users/ME/conversations`;
+  }
+
+  private async ensureMyIdentity(): Promise<{ userId?: string; displayName: string }> {
+    const cached = this.session.store.getAccount();
+    if (cached.userId && cached.displayName) {
+      return { userId: cached.userId, displayName: cached.displayName };
+    }
+    try {
+      const me = await this.graph.me();
+      return {
+        userId: me.id,
+        displayName: me.displayName || me.mail || "Me",
+      };
+    } catch {
+      return { userId: cached.userId, displayName: cached.displayName || "Me" };
+    }
+  }
+
+  async listChats(opts: { limit?: number; unreadOnly?: boolean } = {}): Promise<ChatSummary[]> {
+    const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
+    const baseUrl = await this.conversationsBaseUrl();
+    const myAccount = this.session.store.getAccount();
+    const myUserId = myAccount.userId;
+
+    const chats: ChatSummary[] = [];
+    let url: string | null = `${baseUrl}?${VIEW}&pageSize=${Math.min(Math.max(limit * 2, 50), 200)}`;
+    let pages = 0;
+
+    while (url && chats.length < limit && pages < 5) {
+      pages++;
+      const currentUrl: string = url;
+      const res = await this.session.request<{
+        conversations?: RawConversation[];
+        _metadata?: { backwardLink?: string };
+      }>(currentUrl, SCOPES.ic3);
+
+      const list = res.body?.conversations ?? [];
+      for (const conv of list) {
+        if (chats.length >= limit) break;
+        const kind = classifyChat(conv);
+        if (!kind) continue;
+
+        const id = conv.id!;
+        const tp = (conv.threadProperties ?? {}) as Record<string, unknown>;
+        const props = (conv.properties ?? {}) as Record<string, unknown>;
+        if (props.isemptyconversation === "True" || props.isHidden === "true") continue;
+
+        const lastMsg = conv.lastMessage;
+        const lastMsgTime =
+          lastMsg?.originalarrivaltime ||
+          lastMsg?.composetime ||
+          (typeof props.lastimreceivedtime === "string" ? props.lastimreceivedtime : undefined);
+
+        const lastMsgMs = lastMsgTime ? Date.parse(lastMsgTime) : 0;
+        const readHorizonMs = parseConsumptionHorizonMs(props);
+        const lastSenderId = extractUserIdFromMri(lastMsg?.from);
+        const isFromMe = Boolean(
+          myUserId && lastSenderId && lastSenderId.toLowerCase() === myUserId.toLowerCase(),
+        );
+        const unread = Boolean(
+          lastMsgMs > 0 &&
+            !isFromMe &&
+            (readHorizonMs === null || lastMsgMs > readHorizonMs),
+        );
+
+        if (opts.unreadOnly && !unread) continue;
+
+        const topic =
+          (typeof tp.topic === "string" && tp.topic.trim()) ||
+          (typeof props.topic === "string" && props.topic.trim()) ||
+          "";
+
+        let title = topic;
+        if (!title) {
+          if (kind === "notes") {
+            title = "Notes (You)";
+          } else if (kind === "oneOnOne") {
+            const partner = !isFromMe && lastMsg?.imdisplayname ? lastMsg.imdisplayname : "";
+            title = partner || id;
+          } else {
+            title = lastMsg?.imdisplayname ? `${lastMsg.imdisplayname} (group)` : id;
+          }
+        }
+
+        const preview = lastMsg ? parseChatsvcMessage(lastMsg, { myUserId }).text.slice(0, 120) : undefined;
+
+        chats.push({
+          id,
+          title,
+          kind,
+          ...(lastMsgTime ? { last_message_at: lastMsgTime } : {}),
+          ...(preview ? { last_message_preview: preview } : {}),
+          unread,
+        });
+      }
+
+      const next = res.body?._metadata?.backwardLink;
+      url = next && next !== currentUrl && list.length > 0 ? next : null;
+    }
+
+    // Best-effort resolve missing 1:1 titles via CSA chat aggregator (bounded to top 15 unnamed chats)
+    const unnamed = chats.filter((c) => c.title === c.id && c.kind !== "notes").slice(0, 15);
+    if (unnamed.length > 0) {
+      const region = await this.session.getRegion();
+      await Promise.all(
+        unnamed.map(async (chat) => {
+          try {
+            const detail = await this.getChatAggregatorInfo(region, chat.id);
+            const members = detail.members.filter(
+              (m) => !myUserId || m.user_id.toLowerCase() !== myUserId.toLowerCase(),
+            );
+            if (detail.title) {
+              chat.title = detail.title;
+            } else if (members.length > 0) {
+              chat.title = members.map((m) => m.display_name).filter(Boolean).join(", ");
+            }
+          } catch {
+            // keep fallback id
+          }
+        }),
+      );
+    }
+
+    chats.sort((a, b) => {
+      const ta = a.last_message_at ? Date.parse(a.last_message_at) : 0;
+      const tb = b.last_message_at ? Date.parse(b.last_message_at) : 0;
+      return tb - ta;
+    });
+
+    return chats.slice(0, limit);
+  }
+
+  async getChatAggregatorInfo(
+    region: string,
+    chatId: string,
+  ): Promise<{ title?: string; members: ChatMemberInfo[] }> {
+    const url = `https://teams.cloud.microsoft/api/csa/${region}/api/v1/teams/users/me/chats/${encodeComponent(chatId)}`;
+    const res = await this.session.request<{
+      title?: string;
+      members?: Array<{
+        objectId?: string;
+        mri?: string;
+        displayName?: string;
+        email?: string;
+        userPrincipalName?: string;
+      }>;
+    }>(url, SCOPES.csa);
+
+    const members: ChatMemberInfo[] = [];
+    for (const m of res.body?.members ?? []) {
+      const userId = m.objectId || extractUserIdFromMri(m.mri);
+      const displayName = m.displayName?.trim() || m.email || m.userPrincipalName || "";
+      if (userId && displayName) {
+        members.push({
+          user_id: userId,
+          display_name: displayName,
+          email: m.email || m.userPrincipalName,
+        });
+      }
+    }
+    return {
+      title: res.body?.title?.trim() || undefined,
+      members,
+    };
+  }
+
+  async listChannels(opts: { teamFilter?: string } = {}): Promise<ChannelSummary[]> {
+    const teams = await this.graph.joinedTeams();
+    const filter = opts.teamFilter?.trim().toLowerCase();
+    const matchingTeams = filter
+      ? teams.filter(
+          (t) =>
+            t.id.toLowerCase() === filter || t.displayName.toLowerCase().includes(filter),
+        )
+      : teams;
+
+    const results = await Promise.all(
+      matchingTeams.map(async (team) => {
+        try {
+          const channels = await this.graph.teamChannels(team.id);
+          return channels.map<ChannelSummary>((ch) => ({
+            id: ch.id,
+            team_id: team.id,
+            team: team.displayName,
+            channel: ch.displayName,
+            ...(ch.membershipType ? { membership_type: ch.membershipType } : {}),
+          }));
+        } catch {
+          return [];
+        }
+      }),
+    );
+
+    return results.flat();
+  }
+
+  async readMessages(opts: {
+    conversationId: string;
+    limit?: number;
+    beforeMessageId?: string;
+    threadRootId?: string;
+  }): Promise<{ conversation_id: string; messages: MessageView[] }> {
+    const limit = Math.max(1, Math.min(opts.limit ?? 30, 200));
+    const baseUrl = await this.conversationsBaseUrl();
+    const myUserId = this.session.store.getAccount().userId;
+    const isChannel = isChannelId(opts.conversationId);
+
+    const targetConversation = opts.threadRootId
+      ? `${opts.conversationId};messageid=${opts.threadRootId}`
+      : opts.conversationId;
+
+    const pageSize = Math.min(Math.max(limit * 2, 50), 200);
+    let url: string | null =
+      `${baseUrl}/${encodeComponent(targetConversation)}/messages?${VIEW}&pageSize=${pageSize}&startTime=1`;
+
+    const collected: RawChatsvcMessage[] = [];
+    const seenIds = new Set<string>();
+    let beforeCutoffMs: number | null = opts.beforeMessageId ? Number(opts.beforeMessageId) : null;
+    if (beforeCutoffMs !== null && !Number.isFinite(beforeCutoffMs)) {
+      beforeCutoffMs = null;
+    }
+
+    let pages = 0;
+    const maxPages = opts.beforeMessageId ? 15 : 5;
+
+    while (url && pages < maxPages) {
+      pages++;
+      const res = await this.session.request<{
+        messages?: RawChatsvcMessage[];
+        _metadata?: { backwardLink?: string };
+      }>(url, SCOPES.ic3);
+
+      const pageMsgs = dedupeNewestVersions(res.body?.messages ?? []);
+      for (const m of pageMsgs) {
+        const id = m.id !== undefined ? String(m.id) : "";
+        if (!id || seenIds.has(id)) continue;
+        seenIds.add(id);
+
+        if (opts.beforeMessageId && id === opts.beforeMessageId) {
+          const ts = m.originalarrivaltime ? Date.parse(m.originalarrivaltime) : Number(id);
+          if (Number.isFinite(ts)) beforeCutoffMs = ts;
+          continue;
+        }
+        if (!isDisplayableMessage(m)) continue;
+
+        if (opts.beforeMessageId && beforeCutoffMs !== null) {
+          const msgTs = Number(id) || (m.originalarrivaltime ? Date.parse(m.originalarrivaltime) : 0);
+          if (msgTs >= beforeCutoffMs) continue;
+        }
+        collected.push(m);
+      }
+
+      if (collected.length >= limit && (!opts.beforeMessageId || beforeCutoffMs !== null)) {
+        break;
+      }
+
+      const backward = res.body?._metadata?.backwardLink;
+      if (!backward) break;
+      const next = safeOlderPageUrl(baseUrl, targetConversation, backward);
+      if (!next || next === url) break;
+      url = next;
+    }
+
+    // Parse and return oldest-first
+    const parsed = collected
+      .map((m) => parseChatsvcMessage(m, { myUserId, isChannel }))
+      .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+
+    const trimmed = parsed.slice(Math.max(0, parsed.length - limit));
+    return {
+      conversation_id: opts.conversationId,
+      messages: trimmed,
+    };
+  }
+
+  async recentMessages(opts: {
+    since?: Date;
+    limit?: number;
+    unreadOnly?: boolean;
+    kinds?: Array<"chat" | "channel" | "meeting">;
+    cursor?: string;
+  } = {}): Promise<{ messages: RecentMessageItem[]; next_cursor: string | null }> {
+    const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
+    const cursorData = opts.cursor ? decodeRecentCursor(opts.cursor) : null;
+    const since = cursorData
+      ? new Date(cursorData.sinceMs)
+      : opts.since ?? new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const wanted = new Set(opts.kinds ?? ["chat", "channel", "meeting"]);
+
+    interface Candidate {
+      id: string;
+      title: string;
+      kind: "chat" | "channel" | "meeting";
+      isChannel: boolean;
+    }
+
+    const candidates: Candidate[] = [];
+
+    if (wanted.has("chat") || wanted.has("meeting")) {
+      const chats = await this.listChats({ limit: 80, unreadOnly: opts.unreadOnly });
+      for (const chat of chats) {
+        const k: "chat" | "meeting" = chat.kind === "meeting" ? "meeting" : "chat";
+        if (!wanted.has(k)) continue;
+        if (chat.last_message_at && Date.parse(chat.last_message_at) < since.getTime()) {
+          continue;
+        }
+        candidates.push({ id: chat.id, title: chat.title, kind: k, isChannel: false });
+      }
+    }
+
+    if (wanted.has("channel")) {
+      const channels = await this.listChannels();
+      for (const ch of channels.slice(0, 25)) {
+        candidates.push({
+          id: ch.id,
+          title: `${ch.team} / ${ch.channel}`,
+          kind: "channel",
+          isChannel: true,
+        });
+      }
+    }
+
+    // Fetch newest messages from top active candidates with bounded concurrency
+    const limitedCandidates = candidates.slice(0, 25);
+    const allItems: RecentMessageItem[] = [];
+    const concurrency = 5;
+
+    for (let i = 0; i < limitedCandidates.length; i += concurrency) {
+      const slice = limitedCandidates.slice(i, i + concurrency);
+      const batch = await Promise.all(
+        slice.map(async (c) => {
+          try {
+            const { messages } = await this.readMessages({
+              conversationId: c.id,
+              limit: 25,
+            });
+            return messages
+              .filter((m) => {
+                const ms = Date.parse(m.time);
+                if (ms < since.getTime()) return false;
+                if (cursorData) {
+                  if (ms > cursorData.timeMs) return false;
+                  if (ms === cursorData.timeMs && m.message_id >= cursorData.messageId) return false;
+                }
+                return true;
+              })
+              .map<RecentMessageItem>((m) => ({
+                conversation_id: c.id,
+                conversation: c.title,
+                kind: c.kind,
+                ...m,
+              }));
+          } catch {
+            return [];
+          }
+        }),
+      );
+      for (const list of batch) allItems.push(...list);
+    }
+
+    // Newest first
+    allItems.sort((a, b) => {
+      const diff = Date.parse(b.time) - Date.parse(a.time);
+      if (diff !== 0) return diff;
+      return b.message_id.localeCompare(a.message_id);
+    });
+
+    const hasMore = allItems.length > limit;
+    const page = allItems.slice(0, limit);
+    const last = page[page.length - 1];
+    const nextCursor =
+      hasMore && last
+        ? encodeRecentCursor({
+            timeMs: Date.parse(last.time),
+            messageId: last.message_id,
+            conversationId: last.conversation_id,
+            sinceMs: since.getTime(),
+          })
+        : null;
+
+    return { messages: page, next_cursor: nextCursor };
+  }
+
+  async sendMessage(opts: SendMessageOptions): Promise<SendMessageResult> {
+    const text = opts.text.trim();
+    if (!text) {
+      throw new Error("Message text cannot be empty");
+    }
+    const isChannel = isChannelId(opts.conversationId);
+    if (opts.subject && (!isChannel || opts.replyToMessageId)) {
+      throw new Error("--subject is only valid for a new top-level channel post");
+    }
+
+    const baseUrl = await this.conversationsBaseUrl();
+    const me = await this.ensureMyIdentity();
+
+    // Resolve explicit + auto @mentions
+    const explicitMentions = opts.mentions ?? [];
+    const resolvedMentions: OutgoingMention[] = explicitMentions.map((m, idx) => ({
+      id: idx,
+      userId: m.userId,
+      name: m.name,
+    }));
+    const notMentioned: string[] = [];
+
+    // Auto-detect @DisplayName against chat members if `@` appears in text
+    if (text.includes("@")) {
+      let members: ChatMemberInfo[] = [];
+      try {
+        const region = await this.session.getRegion();
+        const info = await this.getChatAggregatorInfo(region, opts.conversationId);
+        members = info.members;
+      } catch {
+        // Fallback: no member auto-lookup
+      }
+
+      const explicitNames = new Set(resolvedMentions.map((m) => m.name.toLowerCase()));
+      for (const member of members) {
+        if (!member.display_name) continue;
+        if (explicitNames.has(member.display_name.toLowerCase())) continue;
+        const escaped = member.display_name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const re = new RegExp(`(^|[\\s([{"'<,:;])@(${escaped})(?![\\w])`, "i");
+        const match = text.match(re);
+        if (match?.[2]) {
+          resolvedMentions.push({
+            id: resolvedMentions.length,
+            userId: member.user_id,
+            name: match[2],
+          });
+          explicitNames.add(member.display_name.toLowerCase());
+        }
+      }
+    }
+
+    let html = markdownToTeamsHtml(text);
+    const { html: mentionedHtml, propertiesMentions } = applyChatsvcMentions(
+      html,
+      resolvedMentions,
+    );
+    html = mentionedHtml;
+
+    // Optional chat quote-reply when replying inside a non-channel chat
+    let quoteHtml = "";
+    const quotedMsgs: unknown[] = [];
+    let targetConversation = opts.conversationId;
+
+    if (opts.replyToMessageId) {
+      if (isChannel) {
+        targetConversation = `${opts.conversationId};messageid=${opts.replyToMessageId}`;
+      } else {
+        try {
+          const msgUrl = `${baseUrl}/${encodeComponent(opts.conversationId)}/messages/${encodeComponent(opts.replyToMessageId)}?${VIEW}`;
+          const msgRes = await this.session.request<RawChatsvcMessage>(msgUrl, SCOPES.ic3);
+          const raw = msgRes.body;
+          const parsed = parseChatsvcMessage(raw);
+          const senderMri = raw.from?.includes("/")
+            ? raw.from.slice(raw.from.lastIndexOf("/") + 1)
+            : raw.from || (parsed.sender_id ? `8:orgid:${parsed.sender_id}` : "");
+          const timeMs = Date.parse(parsed.time) || Date.now();
+          if (senderMri && parsed.sender) {
+            quoteHtml =
+              `<blockquote itemscope="" itemtype="${REPLY_ITEMTYPE}" itemid="${escapeHtml(opts.replyToMessageId)}">` +
+              `<strong itemprop="mri" itemid="${escapeHtml(senderMri)}">${escapeHtml(parsed.sender)}</strong>` +
+              `<span itemprop="time" itemid="${timeMs}"></span>` +
+              `<p itemprop="preview">${escapeHtml(parsed.text.slice(0, 200))}</p>` +
+              `</blockquote>`;
+            quotedMsgs.push({
+              messageId: opts.replyToMessageId,
+              sender: senderMri,
+              time: timeMs,
+            });
+          }
+        } catch {
+          // If fetching the quoted message fails, send without blockquote
+        }
+      }
+    }
+
+    // Upload inline images via AMS (unless dry-run)
+    const imageList = opts.images ?? [];
+    if (imageList.length > 4) {
+      throw new Error("At most 4 images can be attached per message");
+    }
+
+    const amsRefs: string[] = [];
+    if (!opts.dryRun && imageList.length > 0) {
+      for (const img of imageList) {
+        const uploaded = await this.ams.uploadImage(targetConversation, img.bytes, img.filename);
+        amsRefs.push(uploaded.objectId);
+        html += `<p><img itemtype="${AMS_IMAGE_ITEMTYPE}" itemscope="" src="${uploaded.url}" itemid="${uploaded.objectId}" alt="image"></p>`;
+      }
+    }
+
+    const fullContent = `${quoteHtml}${html}`;
+    const properties: Record<string, unknown> = {
+      importance: "",
+      links: "[]",
+      mentions: propertiesMentions,
+      onbehalfof: null,
+      files: "[]",
+      qtdMsgs: JSON.stringify(quotedMsgs),
+      formatVariant: "TEAMS",
+    };
+    if (opts.subject) {
+      properties.subject = opts.subject.trim();
+    }
+
+    if (opts.dryRun) {
+      return {
+        conversation_id: targetConversation,
+        dry_run: true,
+        html: fullContent,
+        mentions: resolvedMentions.map((m) => ({ user_id: m.userId, name: m.name })),
+        ...(notMentioned.length > 0 ? { not_mentioned: notMentioned } : {}),
+        images_uploaded: 0,
+      };
+    }
+
+    const postUrl = `${baseUrl}/${encodeComponent(targetConversation)}/messages`;
+    const body = {
+      clientmessageid: newClientMessageId(),
+      content: fullContent,
+      messagetype: "RichText/Html",
+      contenttype: "text",
+      imdisplayname: me.displayName,
+      amsreferences: amsRefs,
+      properties,
+    };
+
+    const res = await this.session.request<{ OriginalArrivalTime?: string | number }>(
+      postUrl,
+      SCOPES.ic3,
+      { method: "POST", body },
+    );
+
+    const messageId =
+      res.body?.OriginalArrivalTime !== undefined
+        ? String(res.body.OriginalArrivalTime)
+        : undefined;
+
+    return {
+      conversation_id: targetConversation,
+      ...(messageId ? { message_id: messageId } : {}),
+      mentions: resolvedMentions.map((m) => ({ user_id: m.userId, name: m.name })),
+      ...(notMentioned.length > 0 ? { not_mentioned: notMentioned } : {}),
+      images_uploaded: amsRefs.length,
+    };
+  }
+
+  async addReaction(opts: {
+    conversationId: string;
+    messageId: string;
+    emoji: string;
+    threadRootId?: string;
+  }): Promise<{ conversation_id: string; message_id: string; emoji: string; key: string }> {
+    const key = reactionKeyForInput(opts.emoji);
+    if (!key) {
+      throw new Error(
+        `Unsupported Teams reaction emoji "${opts.emoji}". Pass a standard emoji (e.g. 👍, ❤️, 🎉) or a Teams emotion key.`,
+      );
+    }
+    const baseUrl = await this.conversationsBaseUrl();
+    const targetConv = opts.threadRootId
+      ? `${opts.conversationId};messageid=${opts.threadRootId}`
+      : opts.conversationId;
+    const url = `${baseUrl}/${encodeComponent(targetConv)}/messages/${encodeComponent(opts.messageId)}/properties?name=emotions`;
+
+    await this.session.request(url, SCOPES.ic3, {
+      method: "PUT",
+      body: { emotions: { key, value: Date.now() } },
+    });
+
+    return {
+      conversation_id: targetConv,
+      message_id: opts.messageId,
+      emoji: opts.emoji,
+      key,
+    };
+  }
+
+  async removeReaction(opts: {
+    conversationId: string;
+    messageId: string;
+    emoji: string;
+    threadRootId?: string;
+  }): Promise<{ conversation_id: string; message_id: string; emoji: string; removed_keys: string[] }> {
+    const keys = allReactionKeysForInput(opts.emoji);
+    if (keys.length === 0) {
+      throw new Error(`Unsupported Teams reaction emoji "${opts.emoji}".`);
+    }
+    const baseUrl = await this.conversationsBaseUrl();
+    const targetConv = opts.threadRootId
+      ? `${opts.conversationId};messageid=${opts.threadRootId}`
+      : opts.conversationId;
+    const url = `${baseUrl}/${encodeComponent(targetConv)}/messages/${encodeComponent(opts.messageId)}/properties?name=emotions`;
+
+    const removed: string[] = [];
+    let lastErr: unknown = null;
+    for (const key of keys) {
+      try {
+        await this.session.request(url, SCOPES.ic3, {
+          method: "DELETE",
+          body: { emotions: { key } },
+        });
+        removed.push(key);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (removed.length === 0 && lastErr) {
+      throw lastErr;
+    }
+
+    return {
+      conversation_id: targetConv,
+      message_id: opts.messageId,
+      emoji: opts.emoji,
+      removed_keys: removed,
+    };
+  }
+
+  async getMessageImage(opts: {
+    conversationId: string;
+    messageId: string;
+    imageId: string;
+    threadRootId?: string;
+  }): Promise<{ image_id: string; kind: string; alt?: string; contentType: string; bytes: Uint8Array }> {
+    const baseUrl = await this.conversationsBaseUrl();
+    const targetConv = opts.threadRootId
+      ? `${opts.conversationId};messageid=${opts.threadRootId}`
+      : opts.conversationId;
+    const url = `${baseUrl}/${encodeComponent(targetConv)}/messages/${encodeComponent(opts.messageId)}?${VIEW}`;
+    const res = await this.session.request<RawChatsvcMessage>(url, SCOPES.ic3);
+    const parsed = parseChatsvcMessage(res.body);
+    const img = parsed.images?.find((item) => item.image_id === opts.imageId);
+    if (!img) {
+      const available = (parsed.images ?? []).map((item) => item.image_id).join(", ");
+      throw new Error(
+        `Unknown image_id "${opts.imageId}" on message ${opts.messageId}` +
+          (available ? ` (available: ${available})` : " (message has no images)"),
+      );
+    }
+    const downloaded = await this.ams.downloadImage(img.url);
+    return {
+      image_id: img.image_id,
+      kind: img.kind,
+      ...(img.alt ? { alt: img.alt } : {}),
+      contentType: downloaded.contentType,
+      bytes: downloaded.bytes,
+    };
+  }
+}
+
+interface RecentCursor {
+  timeMs: number;
+  messageId: string;
+  conversationId: string;
+  sinceMs: number;
+}
+
+function encodeRecentCursor(c: RecentCursor): string {
+  const json = JSON.stringify([c.timeMs, c.messageId, c.conversationId, c.sinceMs]);
+  return Buffer.from(json, "utf8").toString("base64url");
+}
+
+function decodeRecentCursor(raw: string): RecentCursor {
+  try {
+    const arr = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as [
+      number,
+      string,
+      string,
+      number,
+    ];
+    if (
+      !Array.isArray(arr) ||
+      typeof arr[0] !== "number" ||
+      typeof arr[1] !== "string" ||
+      typeof arr[2] !== "string" ||
+      typeof arr[3] !== "number"
+    ) {
+      throw new Error("bad tuple");
+    }
+    return { timeMs: arr[0], messageId: arr[1], conversationId: arr[2], sinceMs: arr[3] };
+  } catch {
+    throw new Error("Invalid cursor. Pass the next_cursor value from a previous `tcli recent` call.");
+  }
+}
