@@ -1,13 +1,31 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  AmsClient,
+  isAllowedExternalImageUrl,
+  readResponseBytesWithLimit,
+} from "../src/api/ams";
 import { ChatsClient } from "../src/api/chats";
 import { watchEvents, type WatchEvent, type WatchWebSocket } from "../src/api/realtime";
 import { waitForCdpReady } from "../src/auth/browser";
 import { SCOPES, scopeKey } from "../src/auth/scopes";
 import { AuthRequiredError, TeamsApiError, TeamsSession } from "../src/auth/session";
-import { TokenStore, withFileLock } from "../src/auth/store";
+import {
+  PROFILE_MARKER_FILENAME,
+  prepareProfileDir,
+  TokenStore,
+  withFileLock,
+} from "../src/auth/store";
 import { formatRecentMessages } from "../src/format";
 
 const tempDirs: string[] = [];
@@ -1250,5 +1268,314 @@ describe("ChatsClient recent paging, channel budgets, and mentions", () => {
       conversation_list_capped: true,
       chats_skipped: 55,
     });
+  });
+
+  test("listChannels caps concurrent teamChannels requests to 5", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+
+    const teams = Array.from({ length: 12 }, (_, i) => ({
+      id: `team-${i}`,
+      displayName: `Team ${i}`,
+    }));
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    session.request = (async (url: string) => {
+      if (url.includes("/me/joinedTeams")) {
+        return { status: 200, headers: new Headers(), body: { value: teams }, retryAfter: null };
+      }
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await Bun.sleep(15);
+      inFlight--;
+      const teamId = url.split("/teams/")[1]?.split("/")[0] ?? "team";
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: { value: [{ id: `19:${teamId}@thread.tacv2`, displayName: "General" }] },
+        retryAfter: null,
+      };
+    }) as TeamsSession["request"];
+
+    const channels = await new ChatsClient(session).listChannels();
+    expect(channels).toHaveLength(12);
+    expect(maxInFlight).toBeLessThanOrEqual(5);
+    expect(maxInFlight).toBeGreaterThan(1);
+  });
+
+  test("readMessages rejects non-numeric --before IDs before making network calls", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+    let called = false;
+    session.request = (async () => {
+      called = true;
+      return { status: 200, headers: new Headers(), body: { messages: [] }, retryAfter: null };
+    }) as TeamsSession["request"];
+
+    const client = new ChatsClient(session);
+    await expect(
+      client.readMessages({ conversationId: "19:abc@thread.v2", beforeMessageId: "not-numeric" }),
+    ).rejects.toThrow("Expected a numeric Teams message ID");
+    expect(called).toBe(false);
+  });
+
+  test("getMessageImage fails cleanly on empty/null response body", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+    session.request = (async () => ({
+      status: 200,
+      headers: new Headers(),
+      body: null,
+      retryAfter: null,
+    })) as TeamsSession["request"];
+
+    await expect(
+      new ChatsClient(session).getMessageImage({
+        conversationId: "19:abc@thread.v2",
+        messageId: "1700000000000",
+        imageId: "img-1",
+      }),
+    ).rejects.toThrow("not found or returned an empty response");
+  });
+});
+
+describe("Profile directory protection", () => {
+  test("refuses to purge unmanaged --profile directories and never marks non-empty external dirs", () => {
+    const configDir = makeTempDir();
+    const foreignDir = makeTempDir();
+    const userFile = join(foreignDir, "Local State");
+    writeFileSync(userFile, "important chrome data", "utf8");
+
+    expect(prepareProfileDir(foreignDir, false)).toBe(false);
+    expect(existsSync(join(foreignDir, PROFILE_MARKER_FILENAME))).toBe(false);
+
+    const store = new TokenStore(configDir, foreignDir);
+    expect(store.isManagedProfile()).toBe(false);
+    expect(() => store.purgeProfile()).toThrow(/not created by tcli/);
+    expect(existsSync(userFile)).toBe(true);
+  });
+
+  test("marks and allows purging newly created custom profiles and default profiles", () => {
+    const configDir = makeTempDir();
+    const customDir = join(makeTempDir(), "fresh-profile");
+
+    expect(prepareProfileDir(customDir, false)).toBe(true);
+    expect(existsSync(join(customDir, PROFILE_MARKER_FILENAME))).toBe(true);
+
+    const customStore = new TokenStore(configDir, customDir);
+    expect(customStore.isManagedProfile()).toBe(true);
+    customStore.purgeProfile();
+    expect(existsSync(customDir)).toBe(false);
+
+    // Default profile dir without marker (legacy) is still purgeable, unless it is a symlink
+    const defaultStore = new TokenStore(configDir);
+    mkdirSync(defaultStore.profileDir, { recursive: true });
+    expect(defaultStore.isManagedProfile()).toBe(true);
+    defaultStore.purgeProfile();
+    expect(existsSync(defaultStore.profileDir)).toBe(false);
+
+    const targetDir = makeTempDir();
+    symlinkSync(targetDir, defaultStore.profileDir);
+    expect(defaultStore.isManagedProfile()).toBe(false);
+    expect(() => defaultStore.purgeProfile()).toThrow(/not created by tcli/);
+    expect(existsSync(targetDir)).toBe(true);
+  });
+});
+
+describe("AmsClient download security and streaming limits", () => {
+  test("isAllowedExternalImageUrl allows only known HTTPS image CDNs", () => {
+    expect(isAllowedExternalImageUrl("https://media.giphy.com/media/abc/giphy.gif")).toBe(true);
+    expect(isAllowedExternalImageUrl("https://media.tenor.com/xyz/cat.gif")).toBe(true);
+    expect(isAllowedExternalImageUrl("https://statics.teams.cdn.office.net/evergreen/a.png")).toBe(
+      true,
+    );
+
+    expect(isAllowedExternalImageUrl("http://media.giphy.com/a.gif")).toBe(false);
+    expect(isAllowedExternalImageUrl("https://169.254.169.254/latest/meta-data/")).toBe(false);
+    expect(isAllowedExternalImageUrl("https://internal.corp.local/secret.png")).toBe(false);
+    expect(isAllowedExternalImageUrl("https://evil-giphy.com/a.gif")).toBe(false);
+    expect(isAllowedExternalImageUrl("https://user:pass@media.giphy.com/a.gif")).toBe(false);
+    expect(isAllowedExternalImageUrl("https://media.giphy.com:8443/a.gif")).toBe(false);
+  });
+
+  test("downloadImage refuses untrusted hosts and external redirects without following them", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    const ams = new AmsClient(session);
+
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      fetchCalls++;
+      expect(init?.redirect).toBe("manual");
+      return new Response(null, {
+        status: 302,
+        headers: { Location: "https://169.254.169.254/latest/meta-data/" },
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      await expect(ams.downloadImage("https://internal.corp.local/secret.png")).rejects.toThrow(
+        /untrusted external host/,
+      );
+      expect(fetchCalls).toBe(0);
+
+      await expect(ams.downloadImage("https://media.giphy.com/media/1/giphy.gif")).rejects.toThrow(
+        /Refusing to follow HTTP 302 redirect/,
+      );
+      expect(fetchCalls).toBe(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("readResponseBytesWithLimit rejects oversized Content-Length and oversized streams", async () => {
+    const declaredBig = new Response("small", {
+      headers: { "content-length": "1000" },
+    });
+    await expect(readResponseBytesWithLimit(declaredBig, 100)).rejects.toThrow(
+      /exceeds 100 byte limit/,
+    );
+
+    let chunksSent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksSent++;
+        if (chunksSent > 10) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(64));
+      },
+    });
+    const streamedBig = new Response(stream);
+    await expect(readResponseBytesWithLimit(streamedBig, 100)).rejects.toThrow(
+      /exceeds 100 byte limit/,
+    );
+    expect(chunksSent).toBeLessThanOrEqual(3);
+  });
+});
+
+describe("TeamsSession 429 retry idempotency", () => {
+  test("does not retry non-idempotent POST on 429, but retries idempotent POST", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getToken = async () => "tok-1";
+
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      if (fetchCalls === 1) {
+        return new Response("throttled", { status: 429, headers: { "Retry-After": "0" } });
+      }
+      return new Response(JSON.stringify({ id: "ev-1" }), { status: 201 });
+    }) as unknown as typeof fetch;
+
+    try {
+      await expect(
+        session.request("https://graph.microsoft.com/v1.0/me/events", SCOPES.graphCalendars, {
+          method: "POST",
+          body: { subject: "Sync" },
+        }),
+      ).rejects.toThrow(TeamsApiError);
+      expect(fetchCalls).toBe(1);
+
+      fetchCalls = 0;
+      const res = await session.request<{ id: string }>(
+        "https://teams.cloud.microsoft/api/chatsvc/emea/v1/users/ME/conversations/19:a/messages",
+        SCOPES.ic3,
+        {
+          method: "POST",
+          idempotent: true,
+          body: { clientmessageid: "123", content: "hi" },
+        },
+      );
+      expect(res.body.id).toBe("ev-1");
+      expect(fetchCalls).toBe(2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe("watchEvents frame serialization", () => {
+  test("serializes frames arriving while trouter.connected is awaiting registration", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getToken = async () => "ic3-tok";
+    session.getAuthz = async () => ({
+      skypeToken: "skype-tok",
+      expiresAt: Date.now() + 3_600_000,
+      region: "emea",
+      trouterHost: "trouter2-azsc-a-euno.trouter.teams.microsoft.com",
+    });
+
+    const timeline: string[] = [];
+    session.request = (async (url: string) => {
+      if (url.includes("registrar")) {
+        timeline.push("register-start");
+        await Bun.sleep(40);
+        timeline.push("register-end");
+      }
+      return { status: 200, headers: new Headers(), body: {}, retryAfter: null };
+    }) as TeamsSession["request"];
+
+    const listeners: Record<string, Array<(ev: unknown) => void>> = {};
+    const emit = (type: string, ev: unknown = {}) => {
+      for (const fn of listeners[type] ?? []) fn(ev);
+    };
+    const fakeWs: WatchWebSocket = {
+      readyState: WebSocket.OPEN,
+      send() {},
+      close() {},
+      addEventListener(type: string, fn: (ev: never) => void) {
+        (listeners[type] ??= []).push(fn as (ev: unknown) => void);
+      },
+    };
+
+    const ac = new AbortController();
+    const events: WatchEvent[] = [];
+
+    const run = watchEvents(session, {
+      once: true,
+      signal: ac.signal,
+      createWebSocket: () => fakeWs,
+      onEvent: (ev) => {
+        timeline.push("event");
+        events.push(ev);
+      },
+    });
+
+    await Bun.sleep(10);
+    emit("open");
+    // Deliver trouter.connected and an immediate message frame back-to-back
+    emit("message", {
+      data: `5:::${JSON.stringify({ name: "trouter.connected", args: [{ surl: "https://trouter/s" }] })}`,
+    });
+    emit("message", {
+      data: `3:::${JSON.stringify({
+        id: 7,
+        url: "/v1/users/ME/messaging",
+        body: JSON.stringify({
+          resourceType: "NewMessage",
+          resource: {
+            id: "1700000000001",
+            conversationLink: "https://emea.ng.msg.teams.microsoft.com/v1/users/ME/conversations/19:c@thread.v2",
+            messagetype: "Text",
+            content: "hello",
+            imdisplayname: "Alice",
+          },
+        }),
+      })}`,
+    });
+
+    await run;
+    expect(events).toHaveLength(1);
+    expect(timeline).toEqual(["register-start", "register-end", "event"]);
   });
 });

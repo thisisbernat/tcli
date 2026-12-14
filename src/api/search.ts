@@ -292,6 +292,7 @@ export class SearchClient {
       SCOPES.substrateSearch,
       {
         method: "POST",
+        idempotent: true,
         body,
         headers: {
           "x-client-version": "1",

@@ -12,6 +12,7 @@ import { TranscriptsClient } from "./api/transcripts";
 import { resolveScopeAlias } from "./auth/scopes";
 import { AuthRequiredError, TeamsApiError, TeamsSession } from "./auth/session";
 import {
+  hasJsonFlagInArgv,
   parseIntOption,
   parseRecentKinds,
   parseSearchScope,
@@ -215,12 +216,15 @@ authCmd
     this: Command,
     cmdOpts: { keepProfile?: boolean; purgeProfile?: boolean },
   ) {
+    if (cmdOpts.keepProfile && cmdOpts.purgeProfile) {
+      throw new Error("Cannot pass both --keep-profile and --purge-profile.");
+    }
     const { session, opts } = makeSession(this);
     const shouldPurge = cmdOpts.purgeProfile ? true : !cmdOpts.keepProfile;
-    session.store.clearTokens();
     if (shouldPurge) {
       session.store.purgeProfile();
     }
+    session.store.clearTokens();
     if (opts.json) {
       printJson({ logged_out: true, purged_profile: shouldPurge });
     } else {
@@ -745,6 +749,19 @@ program
 
 // ─── main ─────────────────────────────────────────────────────────────────────
 
+function collectValueTakingFlags(cmd: Command, out = new Set<string>()): Set<string> {
+  for (const opt of cmd.options) {
+    if (opt.required || opt.optional) {
+      if (opt.short) out.add(opt.short);
+      if (opt.long) out.add(opt.long);
+    }
+  }
+  for (const sub of cmd.commands) {
+    collectValueTakingFlags(sub, out);
+  }
+  return out;
+}
+
 function configureCommandTree(cmd: Command, isJson: boolean): void {
   cmd.exitOverride();
   cmd.configureOutput({
@@ -757,8 +774,9 @@ function configureCommandTree(cmd: Command, isJson: boolean): void {
 }
 
 async function main(): Promise<void> {
-  const isJson = process.argv.includes("--json");
-  configureCommandTree(program, isJson);
+  const valueFlags = collectValueTakingFlags(program);
+  const preParseJson = hasJsonFlagInArgv(process.argv.slice(2), valueFlags);
+  configureCommandTree(program, preParseJson);
 
   try {
     await program.parseAsync(process.argv);
@@ -767,6 +785,7 @@ async function main(): Promise<void> {
       if (err.exitCode === 0) {
         return;
       }
+      const isJson = Boolean(program.opts<GlobalOptions>().json) || preParseJson;
       if (err.code === "commander.help") {
         if (isJson) {
           console.error(
@@ -787,6 +806,7 @@ async function main(): Promise<void> {
       process.exit(err.exitCode || 1);
     }
 
+    const isJson = Boolean(program.opts<GlobalOptions>().json);
     const message = err instanceof Error ? err.message : String(err);
     const code =
       err instanceof AuthRequiredError

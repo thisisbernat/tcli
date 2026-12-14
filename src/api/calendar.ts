@@ -253,6 +253,7 @@ export class CalendarClient {
       SCOPES.graphCalendars,
       {
         method: "POST",
+        idempotent: true,
         body,
         headers: { Prefer: 'outlook.timezone="UTC"' },
       },

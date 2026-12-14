@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { resolve } from "node:path";
-import { parseIntOption, parseRecentKinds, parseSearchScope } from "../src/cli-options";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  hasJsonFlagInArgv,
+  parseIntOption,
+  parseRecentKinds,
+  parseSearchScope,
+} from "../src/cli-options";
 
 const CLI_PATH = resolve(import.meta.dir, "../src/cli.ts");
 
@@ -44,6 +51,17 @@ describe("CLI option parsers", () => {
     expect(parseSearchScope("Messages")).toBe("messages");
     expect(parseSearchScope("all")).toBe("all");
     expect(() => parseSearchScope("invalid")).toThrow();
+  });
+
+  test("hasJsonFlagInArgv ignores --json after -- or as an option value", () => {
+    const valueFlags = new Set(["--subject", "--profile", "-o", "--output"]);
+    expect(hasJsonFlagInArgv(["--json", "chats"], valueFlags)).toBe(true);
+    expect(hasJsonFlagInArgv(["chats", "--json"], valueFlags)).toBe(true);
+    expect(hasJsonFlagInArgv(["send", "19:abc", "--", "--json"], valueFlags)).toBe(false);
+    expect(hasJsonFlagInArgv(["send", "19:abc", "--subject", "--json", "hi"], valueFlags)).toBe(
+      false,
+    );
+    expect(hasJsonFlagInArgv(["image", "c", "m", "i", "-o", "--json"], valueFlags)).toBe(false);
   });
 });
 
@@ -94,5 +112,30 @@ describe("CLI argument validation and exit codes", () => {
     expect(parsed.error).toBe("invalid_arguments");
     expect(typeof parsed.message).toBe("string");
     expect(parsed.message.length).toBeGreaterThan(0);
+  });
+
+  test("does not emit JSON error when --json is passed after -- as positional text", () => {
+    const res = runCli(["read", "--before", "not-a-number", "--", "--json"]);
+    expect(res.exitCode).not.toBe(0);
+    expect(res.stderr).toContain("error:");
+    expect(() => JSON.parse(res.stderr.trim())).toThrow();
+  });
+
+  test("auth logout refuses conflicting flags and refuses to purge unmanaged --profile", () => {
+    const conflict = runCli(["auth", "logout", "--keep-profile", "--purge-profile"]);
+    expect(conflict.exitCode).not.toBe(0);
+    expect(conflict.stderr).toContain("Cannot pass both");
+
+    const dir = mkdtempSync(join(tmpdir(), "tcli-foreign-profile-"));
+    const sentinel = join(dir, "Preferences");
+    writeFileSync(sentinel, "keep-me", "utf8");
+    try {
+      const res = runCli(["--profile", dir, "auth", "logout"]);
+      expect(res.exitCode).not.toBe(0);
+      expect(res.stderr).toContain("not created by tcli");
+      expect(existsSync(sentinel)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

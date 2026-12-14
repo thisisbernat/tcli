@@ -188,6 +188,7 @@ export async function watchEvents(session: TeamsSession, opts: WatchOptions): Pr
   const registerTrouter = async (surl: string): Promise<void> => {
     await session.request(REGISTRAR_URL, SCOPES.ic3, {
       method: "POST",
+      idempotent: true,
       body: {
         clientDescription: {
           appId: "TeamsCDLWebWorker",
@@ -363,9 +364,12 @@ function runSingleConnection(params: {
       }, pingIntervalMs);
     });
 
-    ws.addEventListener("message", async (ev) => {
+    let inFlight: Promise<void> | null = null;
+    const pendingMessages: string[] = [];
+
+    const handleMessage = async (text: string): Promise<void> => {
+      if (settled) return;
       try {
-        const text = String(ev.data);
         const frame = parseTrouterFrame(text);
         if (!frame) return;
 
@@ -382,12 +386,16 @@ function runSingleConnection(params: {
               },
             ],
           };
-          ws.send(`5:::${JSON.stringify(authPayload)}`);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(`5:::${JSON.stringify(authPayload)}`);
+          }
           return;
         }
 
         if (frame.kind === "2") {
-          ws.send("2::");
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send("2::");
+          }
           return;
         }
 
@@ -459,7 +467,7 @@ function runSingleConnection(params: {
           } catch {
             return;
           }
-          if (typeof req.id === "number") {
+          if (typeof req.id === "number" && ws.readyState === WebSocket.OPEN) {
             ws.send(
               `3:::${JSON.stringify({ id: req.id, status: 200, headers: {}, body: "" })}`,
             );
@@ -534,6 +542,20 @@ function runSingleConnection(params: {
           `Skipped malformed Trouter message: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
+    };
+
+    const drainQueue = (): void => {
+      if (inFlight || pendingMessages.length === 0) return;
+      const next = pendingMessages.shift()!;
+      inFlight = handleMessage(next).finally(() => {
+        inFlight = null;
+        drainQueue();
+      });
+    };
+
+    ws.addEventListener("message", (ev) => {
+      pendingMessages.push(String(ev.data));
+      drainQueue();
     });
 
     ws.addEventListener("error", () => {

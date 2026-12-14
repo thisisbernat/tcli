@@ -551,42 +551,48 @@ export class ChatsClient {
         )
       : teams;
 
+    const channels: ChannelSummary[] = [];
     const failedTeams: RecentConversationFailure[] = [];
     const rawErrors: unknown[] = [];
+    const concurrency = 5;
 
-    const results = await Promise.all(
-      matchingTeams.map(async (team) => {
-        try {
-          const channels = await this.graph.teamChannels(team.id);
-          return channels.map<ChannelSummary>((ch) => ({
-            id: ch.id,
-            team_id: team.id,
-            team: team.displayName,
-            channel: ch.displayName,
-            ...(ch.membershipType ? { membership_type: ch.membershipType } : {}),
-          }));
-        } catch (err) {
-          if (err instanceof AuthRequiredError) {
-            throw err;
+    for (let i = 0; i < matchingTeams.length; i += concurrency) {
+      const slice = matchingTeams.slice(i, i + concurrency);
+      const batch = await Promise.all(
+        slice.map(async (team) => {
+          try {
+            const teamChannels = await this.graph.teamChannels(team.id);
+            return teamChannels.map<ChannelSummary>((ch) => ({
+              id: ch.id,
+              team_id: team.id,
+              team: team.displayName,
+              channel: ch.displayName,
+              ...(ch.membershipType ? { membership_type: ch.membershipType } : {}),
+            }));
+          } catch (err) {
+            if (err instanceof AuthRequiredError) {
+              throw err;
+            }
+            rawErrors.push(err);
+            failedTeams.push({
+              conversation_id: team.id,
+              conversation: team.displayName,
+              kind: "channel",
+              error: err instanceof Error ? err.message : String(err),
+              ...(err instanceof TeamsApiError ? { status: err.status } : {}),
+            });
+            return [];
           }
-          rawErrors.push(err);
-          failedTeams.push({
-            conversation_id: team.id,
-            conversation: team.displayName,
-            kind: "channel",
-            error: err instanceof Error ? err.message : String(err),
-            ...(err instanceof TeamsApiError ? { status: err.status } : {}),
-          });
-          return [];
-        }
-      }),
-    );
+        }),
+      );
+      for (const list of batch) channels.push(...list);
+    }
 
     if (matchingTeams.length > 0 && failedTeams.length === matchingTeams.length) {
       throw summarizeAllFailuresError("channels", matchingTeams.length, rawErrors);
     }
 
-    return { channels: results.flat(), failedTeams };
+    return { channels, failedTeams };
   }
 
   async listChannels(opts: { teamFilter?: string } = {}): Promise<ChannelSummary[]> {
@@ -635,9 +641,21 @@ export class ChatsClient {
 
     const collected: RawChatsvcMessage[] = [];
     const seenIds = new Set<string>();
-    let beforeCutoffMs: number | null = opts.beforeMessageId ? Number(opts.beforeMessageId) : null;
-    if (beforeCutoffMs !== null && !Number.isFinite(beforeCutoffMs)) {
-      beforeCutoffMs = null;
+    let beforeCutoffMs: number | null = null;
+    if (opts.beforeMessageId !== undefined) {
+      const trimmed = opts.beforeMessageId.trim();
+      if (!/^\d+$/.test(trimmed)) {
+        throw new Error(
+          `Invalid --before message ID "${opts.beforeMessageId}". Expected a numeric Teams message ID.`,
+        );
+      }
+      const parsedBefore = Number(trimmed);
+      if (!Number.isSafeInteger(parsedBefore) || parsedBefore <= 0) {
+        throw new Error(
+          `Invalid --before message ID "${opts.beforeMessageId}". Expected a positive numeric Teams message ID.`,
+        );
+      }
+      beforeCutoffMs = parsedBefore;
     }
 
     let pages = 0;
@@ -666,14 +684,19 @@ export class ChatsClient {
         }
 
         if (opts.beforeMessageId && id === opts.beforeMessageId) {
-          if (Number.isFinite(msgMs)) beforeCutoffMs = msgMs;
+          if (Number.isFinite(msgMs) && msgMs > 0) beforeCutoffMs = msgMs;
           continue;
         }
         if (!isDisplayableMessage(m)) continue;
 
         if (opts.beforeMessageId && beforeCutoffMs !== null) {
-          const msgTs = Number(id) || (Number.isFinite(msgMs) ? msgMs : 0);
-          if (msgTs >= beforeCutoffMs) continue;
+          const msgTs = Number.isFinite(msgMs) && msgMs > 0 ? msgMs : Number(id);
+          if (Number.isFinite(msgTs)) {
+            if (msgTs > beforeCutoffMs) continue;
+            if (msgTs === beforeCutoffMs && compareStrings(id, opts.beforeMessageId) >= 0) {
+              continue;
+            }
+          }
         }
         if (opts.sinceMs !== undefined && Number.isFinite(msgMs) && msgMs < opts.sinceMs) {
           continue;
@@ -1130,7 +1153,7 @@ export class ChatsClient {
     const res = await this.session.request<{ OriginalArrivalTime?: string | number }>(
       postUrl,
       SCOPES.ic3,
-      { method: "POST", body },
+      { method: "POST", idempotent: true, body },
     );
 
     const messageId =
@@ -1231,6 +1254,11 @@ export class ChatsClient {
       : opts.conversationId;
     const url = `${baseUrl}/${encodeComponent(targetConv)}/messages/${encodeComponent(opts.messageId)}?${VIEW}`;
     const res = await this.session.request<RawChatsvcMessage>(url, SCOPES.ic3);
+    if (!res.body || typeof res.body !== "object") {
+      throw new Error(
+        `Message ${opts.messageId} was not found or returned an empty response.`,
+      );
+    }
     const parsed = parseChatsvcMessage(res.body);
     const img = parsed.images?.find((item) => item.image_id === opts.imageId);
     if (!img) {

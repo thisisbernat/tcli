@@ -72,6 +72,19 @@ export function sniffImageType(bytes: Uint8Array): { mimeType: string; ext: stri
   return null;
 }
 
+const ALLOWED_EXTERNAL_IMAGE_EXACT_HOSTS = new Set([
+  "giphy.com",
+  "tenor.com",
+]);
+
+const ALLOWED_EXTERNAL_IMAGE_SUFFIXES = [
+  ".giphy.com",
+  ".tenor.com",
+  ".teams.cdn.office.net",
+  ".cdn.office.net",
+  ".static.microsoft",
+];
+
 export function isTrustedAmsUrl(rawUrl: string): boolean {
   let parsed: URL;
   try {
@@ -80,12 +93,84 @@ export function isTrustedAmsUrl(rawUrl: string): boolean {
     return false;
   }
   if (parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.port && parsed.port !== "443") return false;
   const host = parsed.hostname.toLowerCase();
   return (
     host.endsWith(".asyncgw.teams.microsoft.com") ||
     host.endsWith(".asm.skype.com") ||
     mayCarryCredentials(rawUrl)
   );
+}
+
+export function isAllowedExternalImageUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.port && parsed.port !== "443") return false;
+  const host = parsed.hostname.toLowerCase();
+  if (ALLOWED_EXTERNAL_IMAGE_EXACT_HOSTS.has(host)) return true;
+  return ALLOWED_EXTERNAL_IMAGE_SUFFIXES.some(
+    (suffix) => host.length > suffix.length && host.endsWith(suffix),
+  );
+}
+
+export async function readResponseBytesWithLimit(
+  res: Response,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  const contentLengthRaw = res.headers.get("content-length");
+  if (contentLengthRaw !== null) {
+    const declared = Number(contentLengthRaw.trim());
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore
+      }
+      throw new Error(`Image exceeds ${maxBytes} byte limit`);
+    }
+  }
+
+  if (!res.body) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`Image exceeds ${maxBytes} byte limit`);
+    }
+    return buf;
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error(`Image exceeds ${maxBytes} byte limit`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 export class AmsClient {
@@ -161,18 +246,38 @@ export class AmsClient {
 
   async downloadImage(url: string): Promise<DownloadedImage> {
     if (!isTrustedAmsUrl(url)) {
-      // Public external GIF/sticker (e.g. giphy/tenor) — fetch without credentials
-      const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+      if (!isAllowedExternalImageUrl(url)) {
+        let hostLabel = url;
+        try {
+          hostLabel = new URL(url).hostname || url;
+        } catch {
+          // keep raw label
+        }
+        throw new Error(
+          `Refusing to download image from untrusted external host "${hostLabel}"`,
+        );
+      }
+      // Public external GIF/sticker (e.g. giphy/tenor) — fetch without credentials or redirects
+      const res = await fetch(url, {
+        redirect: "manual",
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get("Location") ?? "(no Location header)";
+        throw new Error(
+          `Refusing to follow HTTP ${res.status} redirect on external image download (${location})`,
+        );
+      }
       if (!res.ok) {
         throw new Error(`Image download failed (HTTP ${res.status})`);
       }
-      const bytes = new Uint8Array(await res.arrayBuffer());
-      if (bytes.byteLength > MAX_DOWNLOAD_BYTES) {
-        throw new Error(`Image exceeds ${MAX_DOWNLOAD_BYTES} byte limit`);
-      }
+      const bytes = await readResponseBytesWithLimit(res, MAX_DOWNLOAD_BYTES);
       return {
         bytes,
-        contentType: res.headers.get("content-type") || sniffImageType(bytes)?.mimeType || "application/octet-stream",
+        contentType:
+          res.headers.get("content-type") ||
+          sniffImageType(bytes)?.mimeType ||
+          "application/octet-stream",
       };
     }
 
@@ -186,15 +291,19 @@ export class AmsClient {
       signal: AbortSignal.timeout(30_000),
     });
 
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("Location") ?? "(no Location header)";
+      throw new Error(
+        `Refusing to follow HTTP ${res.status} redirect on AMS image download (${location})`,
+      );
+    }
+
     if (!res.ok) {
       const errText = (await res.text()).slice(0, 300);
       throw new Error(`AMS image download failed (HTTP ${res.status}): ${errText}`);
     }
 
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    if (bytes.byteLength > MAX_DOWNLOAD_BYTES) {
-      throw new Error(`Image exceeds ${MAX_DOWNLOAD_BYTES} byte limit`);
-    }
+    const bytes = await readResponseBytesWithLimit(res, MAX_DOWNLOAD_BYTES);
     const contentType =
       res.headers.get("content-type") ||
       sniffImageType(bytes)?.mimeType ||

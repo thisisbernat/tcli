@@ -33,6 +33,18 @@ export function unescapeHtml(input: string): string {
     .replaceAll("&amp;", "&");
 }
 
+function formatInlineEmphasis(escaped: string): string {
+  let out = escaped;
+  // Bold **text**
+  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  // Strikethrough ~~text~~
+  out = out.replace(/~~([^~]+)~~/g, "<s>$1</s>");
+  // Italic *text* or _text_
+  out = out.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  out = out.replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, "$1<em>$2</em>");
+  return out;
+}
+
 function renderInlineMarkdown(text: string): string {
   // Split out inline code spans first so formatting inside code is untouched.
   const segments = text.split(/(`[^`]+`)/g);
@@ -42,18 +54,29 @@ function renderInlineMarkdown(text: string): string {
         return `<code>${escapeHtml(seg.slice(1, -1))}</code>`;
       }
       let out = escapeHtml(seg);
-      // Links: [label](https://...)
+      // Extract markdown links into placeholders before emphasis formatting so
+      // `*`, `_`, or `~~` inside href URLs are never rewritten as HTML tags.
+      const links: Array<{ label: string; url: string }> = [];
+      let sentinel = "\u0000L";
+      while (out.includes(sentinel)) {
+        sentinel += "X";
+      }
       out = out.replace(
         /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
-        '<a href="$2">$1</a>',
+        (_match, label: string, url: string) => {
+          const idx = links.length;
+          links.push({ label, url });
+          return `${sentinel}${idx}\u0000`;
+        },
       );
-      // Bold **text**
-      out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-      // Strikethrough ~~text~~
-      out = out.replace(/~~([^~]+)~~/g, "<s>$1</s>");
-      // Italic *text* or _text_
-      out = out.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
-      out = out.replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, "$1<em>$2</em>");
+      out = formatInlineEmphasis(out);
+      for (let i = 0; i < links.length; i++) {
+        const link = links[i]!;
+        out = out.replaceAll(
+          `${sentinel}${i}\u0000`,
+          `<a href="${link.url}">${formatInlineEmphasis(link.label)}</a>`,
+        );
+      }
       return out;
     })
     .join("");

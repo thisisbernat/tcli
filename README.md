@@ -57,7 +57,7 @@ tcli chats [--limit 50] [--unread]
 tcli channels [--team "Engineering"]
 tcli read <conversation-id> [--limit 30] [--before <msg-id>] [--thread <root-id>]
 tcli recent [--since 24h] [--limit 50] [--unread] [--kind chat,channel,meeting] [--cursor <c>]
-tcli search "release checklist" [--scope messages|all|people|chats|channels|files] [--in <conv-id>] [--from <user-id>] [--mentions-me] [--has-attachment]
+tcli search "release checklist" [--scope messages|all|people|chats|channels|files] [--in <conv-id>] [--from <user-id>] [--mentions-me] [--has-attachment] [--offset 0]
 ```
 
 ### Sending, Reacting & Media
@@ -70,18 +70,20 @@ tcli send <channel-id> "Sounds good!" --reply-to <root-msg-id>
 tcli send <chat-id> "Hey @Jane Doe" --mention "<user-id>:Jane Doe" --image ./chart.png
 tcli send <chat-id> "Preview only" --dry-run
 
-tcli react <conversation-id> <message-id> "👍"
-tcli react <conversation-id> <message-id> "👍" --remove
+tcli react <conversation-id> <message-id> "👍" [--thread <root-id>]
+tcli react <conversation-id> <message-id> "👍" --remove [--thread <root-id>]
 
-tcli image <conversation-id> <message-id> <image-id> -o ./photo.png
+tcli image <conversation-id> <message-id> <image-id> [-o ./photo.png] [--thread <root-id>]
 ```
+
+> When `-o/--output` is omitted on `tcli image`, text mode writes `<image-id>.<ext>` into the current working directory, while `--json` returns base64 inline.
 
 ### Realtime Events
 
 ```bash
 tcli watch                                   # Stream live Teams events over Trouter
 tcli watch --conversation <id> --json        # NDJSON stream for one conversation
-tcli watch --once --timeout 30 --json        # Wait for one event
+tcli watch --once --timeout 30 --json --raw  # Wait for one event (include raw Trouter payload)
 ```
 
 ### Calendar, Availability & Transcripts
@@ -92,6 +94,13 @@ tcli availability alice@example.com bob@example.com --start 2026-12-15T08:00:00Z
 tcli create-meeting --subject "Release Review" --start 2026-12-15T10:00:00Z --end 2026-12-15T10:30:00Z --attendee alice@example.com --description "Go/no-go"
 tcli transcript <meeting-chat-id>
 ```
+
+### Environment Variables
+
+- `TCLI_CONFIG_DIR`: Override config directory (default: `$XDG_CONFIG_HOME/tcli` or `~/.config/tcli`).
+- `TCLI_ENDPOINT`: Default CDP endpoint URL (equivalent to `--endpoint`).
+- `TCLI_BROWSER`: Path or binary name of the Chromium browser (equivalent to `--browser`).
+- `TCLI_TENANT`: Default target tenant ID (equivalent to `--tenant`).
 
 ## License
 

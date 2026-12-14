@@ -204,14 +204,6 @@ export class CdpConnection {
     }
   }
 
-  async navigate(url: string): Promise<void> {
-    await this.send("Page.navigate", { url });
-  }
-
-  async reload(): Promise<void> {
-    await this.send("Page.reload", { ignoreCache: false });
-  }
-
   close(): void {
     if (!this.closed) {
       this.closed = true;

@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, chmodSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { createServer } from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
+import { prepareProfileDir } from "./store";
 
 const MACOS_BROWSERS = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -230,15 +231,9 @@ export async function launchBrowser(opts: {
   startUrl: string;
   browserPath?: string;
   readyTimeoutMs?: number;
+  manageProfile?: boolean;
 }): Promise<ManagedBrowser> {
-  mkdirSync(opts.profileDir, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") {
-    try {
-      chmodSync(opts.profileDir, 0o700);
-    } catch {
-      // ignore
-    }
-  }
+  prepareProfileDir(opts.profileDir, Boolean(opts.manageProfile));
 
   const binary = findBrowserBinary(opts.browserPath);
   const major = await detectChromeMajor(binary);

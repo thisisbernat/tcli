@@ -74,9 +74,11 @@ export interface ApiRequestOptions {
   headers?: Record<string, string>;
   body?: unknown;
   rawBody?: string | Uint8Array;
-  binary?: boolean;
-  anonymous?: boolean;
-  skipOrigin?: boolean;
+  /**
+   * Whether the request is safe to retry on HTTP 429.
+   * Defaults to true for GET/PUT/DELETE and false for POST/PATCH.
+   */
+  idempotent?: boolean;
 }
 
 export interface ApiResponse<T = unknown> {
@@ -129,6 +131,7 @@ export class TeamsSession {
         headless: false,
         startUrl: TEAMS_START_URL,
         browserPath: this.browserPath,
+        manageProfile: this.store.isDefaultProfile,
       });
       endpoint = managed.endpoint;
     } else {
@@ -300,6 +303,7 @@ export class TeamsSession {
         headless: true,
         startUrl: TEAMS_START_URL,
         browserPath: this.browserPath,
+        manageProfile: this.store.isDefaultProfile,
       });
       endpoint = managed.endpoint;
     }
@@ -426,7 +430,7 @@ export class TeamsSession {
     }>(
       "https://teams.cloud.microsoft/api/authsvc/v1.0/authz",
       SCOPES.spacesAuthz,
-      { method: "POST" },
+      { method: "POST", idempotent: true },
     );
 
     const skypeToken = res.body?.tokens?.skypeToken;
@@ -468,11 +472,13 @@ export class TeamsSession {
     scope: Scope,
     opts: ApiRequestOptions = {},
   ): Promise<ApiResponse<T>> {
-    if (!opts.anonymous && !mayCarryCredentials(url)) {
+    if (!mayCarryCredentials(url)) {
       throw new Error(`Refusing to send Microsoft credentials to untrusted URL: ${url}`);
     }
 
     const method = opts.method ?? "GET";
+    const canRetryOnThrottle =
+      opts.idempotent ?? (method === "GET" || method === "PUT" || method === "DELETE");
     let forceRefresh = false;
     let didRefresh = false;
     let rejectedToken: string | undefined;
@@ -480,18 +486,15 @@ export class TeamsSession {
 
     while (true) {
       const headers = new Headers(opts.headers);
-      let usedToken: string | undefined;
-      if (!opts.anonymous) {
-        const shouldForce = forceRefresh;
-        forceRefresh = false;
-        usedToken = await this.getToken(scope, {
-          forceRefresh: shouldForce,
-          rejectedToken,
-        });
-        headers.set("Authorization", `Bearer ${usedToken}`);
-        if (!opts.skipOrigin && !headers.has("Origin")) {
-          headers.set("Origin", "https://teams.cloud.microsoft");
-        }
+      const shouldForce = forceRefresh;
+      forceRefresh = false;
+      const usedToken = await this.getToken(scope, {
+        forceRefresh: shouldForce,
+        rejectedToken,
+      });
+      headers.set("Authorization", `Bearer ${usedToken}`);
+      if (!headers.has("Origin")) {
+        headers.set("Origin", "https://teams.cloud.microsoft");
       }
 
       let bodyInit: BodyInit | undefined;
@@ -513,11 +516,11 @@ export class TeamsSession {
         method,
         headers,
         body: bodyInit,
-        redirect: opts.anonymous ? "follow" : "manual",
+        redirect: "manual",
         signal: AbortSignal.timeout(30_000),
       });
 
-      if (!opts.anonymous && response.status >= 300 && response.status < 400) {
+      if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get("Location") ?? "(no Location header)";
         throw new Error(
           `Refusing to follow HTTP ${response.status} redirect on credentialed request to ${url} -> ${location}`,
@@ -526,7 +529,7 @@ export class TeamsSession {
 
       const retryAfter = response.headers.get("Retry-After");
 
-      if (response.status === 401 && !opts.anonymous && !didRefresh) {
+      if (response.status === 401 && !didRefresh) {
         this.log(`401 on ${url}, forcing token refresh...`);
         this.store.deleteToken(scopeKey(scope, this.tenant));
         didRefresh = true;
@@ -535,7 +538,7 @@ export class TeamsSession {
         continue;
       }
 
-      if (response.status === 429 && throttleRetries < MAX_THROTTLE_RETRIES) {
+      if (response.status === 429 && canRetryOnThrottle && throttleRetries < MAX_THROTTLE_RETRIES) {
         throttleRetries++;
         const waitMs = parseRetryAfterMs(retryAfter) ?? 2000 * throttleRetries;
         this.log(`429 throttled on ${url}, waiting ${waitMs}ms...`);
@@ -544,18 +547,14 @@ export class TeamsSession {
       }
 
       let parsedBody: unknown;
-      if (opts.binary && response.ok) {
-        parsedBody = new Uint8Array(await response.arrayBuffer());
+      const text = await response.text();
+      if (!text) {
+        parsedBody = null;
       } else {
-        const text = await response.text();
-        if (!text) {
-          parsedBody = null;
-        } else {
-          try {
-            parsedBody = JSON.parse(text);
-          } catch {
-            parsedBody = text;
-          }
+        try {
+          parsedBody = JSON.parse(text);
+        } catch {
+          parsedBody = text;
         }
       }
 

@@ -99,6 +99,16 @@ describe("markdown and mentions", () => {
     expect(res.notMentioned).toEqual(["Ada"]);
     expect(res.propertiesMentions).toBe("[]");
   });
+
+  test("preserves underscores, asterisks, and tildes inside markdown link URLs", () => {
+    const html = markdownToTeamsHtml(
+      "See [docs](https://example.com/a*b*_c_/~~d~~) and **check [*bold* link](https://example.com/_x_y_)**",
+    );
+    expect(html).toContain('<a href="https://example.com/a*b*_c_/~~d~~">docs</a>');
+    expect(html).toContain(
+      '<strong>check <a href="https://example.com/_x_y_"><em>bold</em> link</a></strong>',
+    );
+  });
 });
 
 describe("terminal escape sanitization", () => {

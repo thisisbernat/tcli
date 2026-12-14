@@ -59,3 +59,22 @@ export function parseSearchScope(raw: string): SearchScope {
   }
   return normalized as SearchScope;
 }
+
+/**
+ * Checks whether `--json` appears as a flag in raw CLI args, stopping at `--`
+ * and skipping values belonging to options that take an argument.
+ */
+export function hasJsonFlagInArgv(
+  args: readonly string[],
+  valueTakingFlags: ReadonlySet<string>,
+): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (token === "--") return false;
+    if (token === "--json") return true;
+    if (valueTakingFlags.has(token)) {
+      i++;
+    }
+  }
+  return false;
+}

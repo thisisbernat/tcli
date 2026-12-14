@@ -50,19 +50,6 @@ export class GraphClient {
     return res.body.value ?? [];
   }
 
-  async searchPeople(query: string, top = 10): Promise<GraphUser[]> {
-    const term = query.replaceAll('"', "").trim();
-    if (!term) return [];
-    const search = encodeURIComponent(
-      `"displayName:${term}" OR "mail:${term}" OR "userPrincipalName:${term}"`,
-    );
-    const url = `${GRAPH}/v1.0/users?$search=${search}&$select=id,displayName,mail,userPrincipalName,jobTitle,department&$top=${top}`;
-    const res = await this.session.request<{ value?: GraphUser[] }>(url, SCOPES.graphMe, {
-      headers: { ConsistencyLevel: "eventual" },
-    });
-    return res.body.value ?? [];
-  }
-
   async userByAddress(address: string): Promise<GraphUser | null> {
     const escaped = address.replaceAll("'", "''");
     const filter = encodeURIComponent(`mail eq '${escaped}' or userPrincipalName eq '${escaped}'`);

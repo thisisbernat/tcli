@@ -3,8 +3,10 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -13,7 +15,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+
+export const PROFILE_MARKER_FILENAME = ".tcli-managed-profile";
 
 export interface CachedToken {
   token: string;
@@ -149,12 +153,17 @@ export async function withFileLock<T>(
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== "EEXIST") throw err;
       if (isStaleLock(lockPath, staleMs)) {
+        let removed = false;
         try {
           unlinkSync(lockPath);
+          removed = true;
         } catch {
-          // another contender may have removed it
+          // another contender may have removed or replaced it
         }
-        continue;
+        if (removed) {
+          await Bun.sleep(Math.min(pollMs, 10));
+          continue;
+        }
       }
       await Bun.sleep(pollMs + Math.floor(Math.random() * 50));
     }
@@ -179,9 +188,49 @@ export async function withFileLock<T>(
   }
 }
 
+export function prepareProfileDir(profileDir: string, treatAsManaged = false): boolean {
+  const markerPath = join(profileDir, PROFILE_MARKER_FILENAME);
+  let shouldManage = treatAsManaged;
+
+  if (!existsSync(profileDir)) {
+    mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+    shouldManage = true;
+  } else if (!shouldManage) {
+    if (existsSync(markerPath)) {
+      shouldManage = true;
+    } else {
+      try {
+        shouldManage = readdirSync(profileDir).length === 0;
+      } catch {
+        shouldManage = false;
+      }
+    }
+  }
+
+  if (shouldManage) {
+    if (process.platform !== "win32") {
+      try {
+        chmodSync(profileDir, 0o700);
+      } catch {
+        // ignore
+      }
+    }
+    if (!existsSync(markerPath)) {
+      try {
+        writeFileSync(markerPath, "tcli-managed-browser-profile\n", { mode: 0o600 });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return shouldManage;
+}
+
 export class TokenStore {
   readonly configDir: string;
   readonly profileDir: string;
+  readonly isDefaultProfile: boolean;
   readonly tokensPath: string;
   readonly refreshLockPath: string;
   private data: TokenStoreData;
@@ -192,7 +241,9 @@ export class TokenStore {
 
   constructor(configDir?: string, profileDirOverride?: string) {
     this.configDir = resolveConfigDir(configDir);
-    this.profileDir = profileDirOverride || join(this.configDir, "browser-profile");
+    const defaultProfileDir = join(this.configDir, "browser-profile");
+    this.profileDir = profileDirOverride || defaultProfileDir;
+    this.isDefaultProfile = resolve(this.profileDir) === resolve(defaultProfileDir);
     this.tokensPath = join(this.configDir, "tokens.json");
     this.refreshLockPath = join(this.configDir, "refresh.lock");
     this.data = this.load();
@@ -336,10 +387,31 @@ export class TokenStore {
     }
   }
 
-  purgeProfile(): void {
-    if (existsSync(this.profileDir)) {
-      rmSync(this.profileDir, { recursive: true, force: true });
+  isManagedProfile(): boolean {
+    if (!existsSync(this.profileDir)) return false;
+    try {
+      const st = lstatSync(this.profileDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    } catch {
+      return false;
     }
+    if (existsSync(join(this.profileDir, PROFILE_MARKER_FILENAME))) {
+      return true;
+    }
+    return this.isDefaultProfile;
+  }
+
+  purgeProfile(): void {
+    if (!existsSync(this.profileDir)) {
+      return;
+    }
+    if (!this.isManagedProfile()) {
+      throw new Error(
+        `Refusing to delete browser profile directory "${this.profileDir}" because it was not created by tcli. ` +
+          "Pass --keep-profile to only clear cached tokens, or remove the directory manually.",
+      );
+    }
+    rmSync(this.profileDir, { recursive: true, force: true });
   }
 
   hasProfile(): boolean {
