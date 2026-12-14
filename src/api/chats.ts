@@ -367,6 +367,12 @@ export class ChatsClient {
     channelActivityMs: Map<string, number>;
     channelUnread: Map<string, boolean>;
     truncated: boolean;
+    /**
+     * When truncated: the newest last-activity time (ms) among conversations left out,
+     * counting unfetched pages by the oldest activity on the last page fetched (the list
+     * comes newest activity first). Infinity when it can't be bounded; null when not truncated.
+     */
+    newestSkippedActivityMs: number | null;
   }> {
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
     const baseUrl = await this.conversationsBaseUrl();
@@ -380,6 +386,7 @@ export class ChatsClient {
     let pages = 0;
     const maxPages = 5;
     let truncated = false;
+    let newestSkippedActivityMs = Number.NEGATIVE_INFINITY;
 
     while (url && chats.length < limit && pages < maxPages) {
       pages++;
@@ -390,6 +397,7 @@ export class ChatsClient {
       }>(currentUrl, SCOPES.ic3);
 
       const list = res.body?.conversations ?? [];
+      let pageOldestMs = Number.POSITIVE_INFINITY;
       for (const conv of list) {
         const id = conv.id ?? "";
         const props = (conv.properties ?? {}) as Record<string, unknown>;
@@ -399,6 +407,9 @@ export class ChatsClient {
           lastMsg?.composetime ||
           (typeof props.lastimreceivedtime === "string" ? props.lastimreceivedtime : undefined);
         const lastMsgMs = lastMsgTime ? Date.parse(lastMsgTime) : 0;
+        if (Number.isFinite(lastMsgMs) && lastMsgMs > 0 && lastMsgMs < pageOldestMs) {
+          pageOldestMs = lastMsgMs;
+        }
 
         const readHorizonMs = parseConsumptionHorizonMs(props);
         const lastSenderId = extractUserIdFromMri(lastMsg?.from);
@@ -431,6 +442,8 @@ export class ChatsClient {
 
         if (chats.length >= limit) {
           truncated = true;
+          const skippedMs = Number.isFinite(lastMsgMs) && lastMsgMs > 0 ? lastMsgMs : Number.POSITIVE_INFINITY;
+          newestSkippedActivityMs = Math.max(newestSkippedActivityMs, skippedMs);
           continue;
         }
 
@@ -468,6 +481,7 @@ export class ChatsClient {
       const hasNextPage = Boolean(safeNext && safeNext !== currentUrl && list.length > 0);
       if (hasNextPage && (chats.length >= limit || pages >= maxPages)) {
         truncated = true;
+        newestSkippedActivityMs = Math.max(newestSkippedActivityMs, pageOldestMs);
       }
       url = hasNextPage ? safeNext : null;
     }
@@ -501,7 +515,13 @@ export class ChatsClient {
       return tb - ta;
     });
 
-    return { chats: chats.slice(0, limit), channelActivityMs, channelUnread, truncated };
+    return {
+      chats: chats.slice(0, limit),
+      channelActivityMs,
+      channelUnread,
+      truncated,
+      newestSkippedActivityMs: truncated ? newestSkippedActivityMs : null,
+    };
   }
 
   async getChatAggregatorInfo(
@@ -809,13 +829,17 @@ export class ChatsClient {
         channelActivityMs: activity,
         channelUnread: unreadMap,
         truncated: listTruncated,
+        newestSkippedActivityMs,
       } = await this.listConversationsInternal({
         limit: 80,
         unreadOnly: opts.unreadOnly,
       });
       channelActivityMs = activity;
       channelUnread = unreadMap;
-      conversationListCapped = listTruncated;
+      // Only a cap that left out a conversation active inside the window loses messages.
+      // Channels beyond the cap are still scanned below (unknown activity counts as a candidate).
+      conversationListCapped =
+        listTruncated && (newestSkippedActivityMs === null || newestSkippedActivityMs >= since.getTime());
 
       if (wanted.has("chat") || wanted.has("meeting")) {
         for (const chat of chats) {

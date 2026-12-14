@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseCalendarEvents, parseSchedules } from "../src/api/calendar";
+import { filterToWindow, parseCalendarEvents, parseSchedules } from "../src/api/calendar";
 import { safeConversationsPageUrl, safeOlderPageUrl } from "../src/api/chats";
 import { emojiForReactionKey, reactionKeyForInput } from "../src/api/emotions";
 import {
@@ -386,5 +386,42 @@ describe("calendar & transcripts & trouter", () => {
     const past = parseSinceOrDate("24h", "past");
     expect(Date.now() - past.getTime()).toBeGreaterThan(23 * 3_600_000);
     expect(parseSinceOrDate("2026-12-15T09:00:00Z").toISOString()).toBe("2026-12-15T09:00:00.000Z");
+  });
+});
+
+describe("calendar window and all-day parsing", () => {
+  test("reads isAllDayEvent from the Teams calendarView shape", () => {
+    const [m] = parseCalendarEvents([
+      {
+        objectId: "e1",
+        subject: "Sprint start",
+        startTime: "2026-12-14T00:00:00+00:00",
+        endTime: "2026-12-15T00:00:00+00:00",
+        isAllDayEvent: true,
+      },
+    ]);
+    expect(m?.all_day).toBe(true);
+  });
+
+  test("keeps only meetings overlapping the half-open window", () => {
+    const mk = (id: string, start: string, end: string) => ({
+      id,
+      title: id,
+      start,
+      end,
+      all_day: false,
+    });
+    const kept = filterToWindow(
+      [
+        mk("ends-at-start", "2026-12-13T23:00:00.000Z", "2026-12-14T00:00:00.000Z"),
+        mk("inside", "2026-12-14T10:00:00.000Z", "2026-12-14T11:00:00.000Z"),
+        mk("straddles-end", "2026-12-20T23:30:00.000Z", "2026-12-21T00:30:00.000Z"),
+        mk("starts-at-end", "2026-12-21T00:00:00.000Z", "2026-12-22T00:00:00.000Z"),
+        mk("zero-length-at-start", "2026-12-14T00:00:00.000Z", "2026-12-14T00:00:00.000Z"),
+      ],
+      new Date("2026-12-14T00:00:00.000Z"),
+      new Date("2026-12-21T00:00:00.000Z"),
+    );
+    expect(kept.map((m) => m.id)).toEqual(["inside", "straddles-end", "zero-length-at-start"]);
   });
 });

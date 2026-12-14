@@ -145,7 +145,8 @@ export function parseCalendarEvents(body: unknown): MeetingItem[] {
       title: asNonEmpty(e.subject) || "(No title)",
       start: start.toISOString(),
       end: end.toISOString(),
-      all_day: Boolean(e.isAllDay),
+      // Graph calls it isAllDay; the Teams MT calendarView calls it isAllDayEvent.
+      all_day: Boolean(e.isAllDay ?? e.isAllDayEvent),
       ...(organizer ? { organizer } : {}),
       ...(location ? { location } : {}),
       ...(joinUrl ? { join_url: joinUrl } : {}),
@@ -156,6 +157,22 @@ export function parseCalendarEvents(body: unknown): MeetingItem[] {
 
   out.sort((a, b) => Date.parse(a.start) - Date.parse(b.start) || Date.parse(a.end) - Date.parse(b.end));
   return out;
+}
+
+/**
+ * Keeps meetings that overlap the half-open window [start, end). The calendar API also
+ * returns a meeting that starts exactly at `end` or ends exactly at `start`, which would
+ * show it in two adjacent windows.
+ */
+export function filterToWindow(meetings: MeetingItem[], start: Date, end: Date): MeetingItem[] {
+  const startMs = start.getTime();
+  const endMs = end.getTime();
+  return meetings.filter((m) => {
+    const mStart = Date.parse(m.start);
+    const mEnd = Date.parse(m.end);
+    if (mStart >= endMs) return false;
+    return mEnd > startMs || (mEnd === mStart && mStart >= startMs);
+  });
 }
 
 export function parseSchedules(body: unknown): PersonAvailability[] {
@@ -218,16 +235,14 @@ export class CalendarClient {
     const primaryUrl = `https://teams.cloud.microsoft/api/mt/${region}/v2.1/me/calendars/calendarView?startDate=${startStr}&endDate=${endStr}`;
     const fallbackUrl = `https://teams.cloud.microsoft/api/mt/${region}/beta/me/calendarEvents?StartDate=${startStr}&EndDate=${endStr}`;
 
+    let body: unknown;
     try {
-      const res = await this.session.request(primaryUrl, SCOPES.spacesUser);
-      return parseCalendarEvents(res.body);
+      body = (await this.session.request(primaryUrl, SCOPES.spacesUser)).body;
     } catch (err) {
-      if (err instanceof TeamsApiError && (err.status === 403 || err.status === 404)) {
-        const fallbackRes = await this.session.request(fallbackUrl, SCOPES.spacesUser);
-        return parseCalendarEvents(fallbackRes.body);
-      }
-      throw err;
+      if (!(err instanceof TeamsApiError && (err.status === 403 || err.status === 404))) throw err;
+      body = (await this.session.request(fallbackUrl, SCOPES.spacesUser)).body;
     }
+    return filterToWindow(parseCalendarEvents(body), start, end);
   }
 
   async findAvailability(opts: {

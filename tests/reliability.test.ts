@@ -498,6 +498,54 @@ describe("ChatsClient recent paging, channel budgets, and mentions", () => {
     });
   });
 
+  test("flags conversation_list_capped only when a conversation left out was active in the window", async () => {
+    const dir = makeTempDir();
+    const session = new TeamsSession({ configDir: dir });
+    session.getRegion = async () => "emea";
+
+    const baseTime = Date.parse("2026-12-14T12:00:00.000Z");
+    // 90 chats, newest activity first, one hour apart: more than the 80 recent scans.
+    const conversations = Array.from({ length: 90 }, (_, i) => {
+      const ts = baseTime - i * 3_600_000;
+      return {
+        id: `19:c${i}@thread.v2`,
+        threadProperties: { threadType: "chat", topic: `Chat ${i}` },
+        lastMessage: {
+          id: String(ts),
+          originalarrivaltime: new Date(ts).toISOString(),
+          messagetype: "Text",
+          content: `Last in ${i}`,
+          imdisplayname: "Alice",
+        },
+      };
+    });
+
+    session.request = (async (url: string) => {
+      if (url.includes("/users/ME/conversations?")) {
+        return { status: 200, headers: new Headers(), body: { conversations }, retryAfter: null };
+      }
+      const conv = conversations.find((c) => url.includes(encodeURIComponent(c.id)));
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: { messages: conv ? [conv.lastMessage] : [] },
+        retryAfter: null,
+      };
+    }) as TeamsSession["request"];
+
+    const client = new ChatsClient(session);
+
+    // Window covers chats 0-2; the 10 left out are all older.
+    const narrow = await client.recentMessages({ since: new Date(baseTime - 2.5 * 3_600_000), kinds: ["chat"] });
+    expect(narrow.messages).toHaveLength(3);
+    expect(narrow.truncation?.conversation_list_capped).toBeUndefined();
+
+    // Window reaches chat 85, which the scan left out.
+    const wide = await client.recentMessages({ since: new Date(baseTime - 86 * 3_600_000), kinds: ["chat"] });
+    expect(wide.truncated).toBe(true);
+    expect(wide.truncation?.conversation_list_capped).toBe(true);
+  });
+
   test("pages past 25 messages in a busy chat using next_cursor", async () => {
     const dir = makeTempDir();
     const session = new TeamsSession({ configDir: dir });
