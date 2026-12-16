@@ -103,6 +103,7 @@ describe("CLI argument validation and exit codes", () => {
     ["invalid watch timeout", ["watch", "--timeout", "invalid", "--json"]],
     ["unknown option", ["chats", "--bogus-flag", "--json"]],
     ["missing required argument", ["read", "--json"]],
+    ["missing message ID on edit", ["edit", "19:abc@thread.v2", "--json"]],
     ["bare invocation with --json", ["--json"]],
   ])("emits structured JSON error on stderr for %s", (_label, args) => {
     const res = runCli(args);

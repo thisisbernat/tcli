@@ -109,7 +109,7 @@ export function isDisplayableMessage(raw: RawChatsvcMessage): boolean {
   );
 }
 
-function parseJsonProperty<T>(value: unknown): T | null {
+export function parseJsonProperty<T>(value: unknown): T | null {
   if (!value) return null;
   if (typeof value === "object") return value as T;
   if (typeof value === "string") {
@@ -128,10 +128,11 @@ function extractAttr(tag: string, name: string): string | undefined {
   return match?.[1] !== undefined ? unescapeHtml(match[1]) : undefined;
 }
 
+const REPLY_BLOCKQUOTE_RE =
+  /<blockquote[^>]*itemtype="http:\/\/schema\.skype\.com\/Reply"[^>]*>([\s\S]*?)<\/blockquote>/i;
+
 function parseQuote(html: string): { quote?: QuoteInfo; strippedHtml: string } {
-  const re =
-    /<blockquote[^>]*itemtype="http:\/\/schema\.skype\.com\/Reply"[^>]*>([\s\S]*?)<\/blockquote>/i;
-  const match = html.match(re);
+  const match = html.match(REPLY_BLOCKQUOTE_RE);
   if (!match) return { strippedHtml: html };
 
   const fullTag = match[0];
@@ -157,6 +158,24 @@ function parseQuote(html: string): { quote?: QuoteInfo; strippedHtml: string } {
   };
 }
 
+function isEmojiSprite(tag: string): boolean {
+  const itemType = (extractAttr(tag, "itemtype") ?? "").toLowerCase();
+  return itemType.includes("emoji") || (extractAttr(tag, "src") ?? "").includes("/emoticons/");
+}
+
+/**
+ * Splits out the parts of a message's HTML that Markdown can't express, so an edit can carry them
+ * over: the quoted-reply block and the inline images/GIFs/stickers (not emoji sprites).
+ */
+export function extractEditPreservedHtml(html: string): { quoteHtml: string; imageTags: string[] } {
+  const quotes = new RegExp(REPLY_BLOCKQUOTE_RE, "gi");
+  const images = html.replace(quotes, "").match(/<img\b[^>]*>/gi) ?? [];
+  return {
+    quoteHtml: (html.match(quotes) ?? []).join(""),
+    imageTags: images.filter((tag) => !isEmojiSprite(tag)),
+  };
+}
+
 function parseImages(html: string): ImageInfo[] {
   const images: ImageInfo[] = [];
   const seen = new Set<string>();
@@ -170,7 +189,7 @@ function parseImages(html: string): ImageInfo[] {
     if (!src || !src.startsWith("https://")) continue;
     const itemType = (extractAttr(tag, "itemtype") ?? "").toLowerCase();
     // Skip inline Teams emoji sprites
-    if (itemType.includes("emoji") || src.includes("/emoticons/")) continue;
+    if (isEmojiSprite(tag)) continue;
 
     const itemId = extractAttr(tag, "itemid");
     const alt = extractAttr(tag, "alt");

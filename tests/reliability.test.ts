@@ -1411,6 +1411,112 @@ describe("ChatsClient recent paging, channel budgets, and mentions", () => {
   });
 });
 
+describe("ChatsClient.editMessage", () => {
+  const ME = "https://emea.ng.msg.teams.microsoft.com/v1/users/ME/contacts/8:orgid:me-1";
+  const QUOTE =
+    '<blockquote itemscope itemtype="http://schema.skype.com/Reply" itemid="1700000000000">' +
+    '<strong itemprop="mri" itemid="8:orgid:alice-1">Alice</strong><p itemprop="preview">Ship?</p></blockquote>';
+  const IMAGE =
+    '<img itemtype="http://schema.skype.com/AMSImage" src="https://eu-api.asm.skype.com/v1/objects/img-9/views/imgo" itemid="img-9">';
+
+  function setup(original: Record<string, unknown>) {
+    const session = new TeamsSession({ configDir: makeTempDir() });
+    session.getRegion = async () => "emea";
+    session.store.updateAccount({ userId: "me-1", displayName: "Me" });
+    const puts: Array<{ url: string; body: Record<string, any> }> = [];
+    session.request = (async (url: string, _scope: unknown, init?: { method?: string; body?: any }) => {
+      if (init?.method) puts.push({ url, body: init.body });
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: init?.method
+          ? null
+          : { id: "1700000001000", from: ME, imdisplayname: "Me", messagetype: "RichText/Html", ...original },
+        retryAfter: null,
+      };
+    }) as TeamsSession["request"];
+    const client = new ChatsClient(session);
+    client.getChatAggregatorInfo = async () => ({ members: [] });
+    return { client, puts };
+  }
+
+  const edit = { conversationId: "19:abc@thread.v2", messageId: "1700000001000", text: "**new**" };
+
+  test("replaces the text and carries over quote, images, files and subject", async () => {
+    const { client, puts } = setup({
+      clientmessageid: "42",
+      content: `${QUOTE}<p>old ${IMAGE}<img itemtype="http://schema.skype.com/Emoji" src="https://x/emoticons/smile"></p>`,
+      amsreferences: ["img-9"],
+      properties: {
+        subject: "Weekly",
+        files: '[{"fileName":"a.pdf"}]',
+        cards: [],
+        qtdMsgs: [{ messageId: 1700000000000, sender: "8:orgid:alice-1", time: 1700000000000, validationResult: "Valid" }],
+      },
+    });
+
+    const res = await client.editMessage(edit);
+
+    expect(res.previous_text).toBe("old");
+    expect(res.images_kept).toBe(1);
+    expect(puts).toHaveLength(1);
+    expect(puts[0]!.url).toEndWith("/19%3Aabc%40thread.v2/messages/1700000001000");
+    const { body } = puts[0]!;
+    expect(body.content).toBe(`${QUOTE}<p><strong>new</strong></p><p>${IMAGE}</p>`);
+    expect(body.clientmessageid).toBe("42");
+    expect(body.amsreferences).toEqual(["img-9"]);
+    expect(body.properties.subject).toBe("Weekly");
+    expect(body.properties.files).toBe('[{"fileName":"a.pdf"}]');
+    expect(body.properties.cards).toBe("[]");
+    expect(JSON.parse(body.properties.qtdMsgs)).toEqual([
+      { messageId: "1700000000000", sender: "8:orgid:alice-1", time: 1700000000000 },
+    ]);
+  });
+
+  test("addresses channel replies through their thread and re-mentions people by name", async () => {
+    const { client, puts } = setup({
+      content: "<p>hi</p>",
+      properties: {
+        mentions: JSON.stringify([
+          { displayName: "Jane Doe", mri: "8:orgid:jane-1" },
+          { displayName: "General", mri: "19:general@thread.tacv2" },
+        ]),
+      },
+    });
+
+    const res = await client.editMessage({
+      ...edit,
+      conversationId: "19:chan@thread.tacv2",
+      threadRootId: "1700000000500",
+      text: "Thanks @Jane Doe in @General",
+    });
+
+    expect(res.mentions).toEqual([{ user_id: "jane-1", name: "Jane Doe" }]);
+    expect(puts[0]!.url).toContain(encodeURIComponent("19:chan@thread.tacv2;messageid=1700000000500"));
+    expect(JSON.parse(puts[0]!.body.properties.mentions)[0].mri).toBe("8:orgid:jane-1");
+  });
+
+  test("dry-run returns the HTML without editing", async () => {
+    const { client, puts } = setup({ content: "<p>old</p>" });
+    const res = await client.editMessage({ ...edit, dryRun: true });
+    expect(res).toMatchObject({ dry_run: true, html: "<p><strong>new</strong></p>", previous_text: "old" });
+    expect(puts).toHaveLength(0);
+  });
+
+  test.each([
+    ["someone else's message", { from: "8:orgid:alice-1" }, {}, "only edit your own"],
+    ["a deleted message", { properties: { deletetime: 1 } }, {}, "missing or deleted"],
+    ["a call recording", { messagetype: "RichText/Media_CallRecording" }, {}, "only regular text"],
+    ["a forwarded message", { properties: { forwardedMessages: '[{"originalMessageId":"1"}]' } }, {}, "only regular text"],
+    ["empty text", {}, { text: "  " }, "cannot be empty"],
+    ["a non-numeric message ID", {}, { messageId: "../x" }, "Invalid message ID"],
+  ])("refuses %s", async (_label, original, opts, message) => {
+    const { client, puts } = setup({ content: "<p>old</p>", ...original });
+    await expect(client.editMessage({ ...edit, ...opts })).rejects.toThrow(message);
+    expect(puts).toHaveLength(0);
+  });
+});
+
 describe("Profile directory protection", () => {
   test("refuses to purge unmanaged --profile directories and never marks non-empty external dirs", () => {
     const configDir = makeTempDir();

@@ -11,9 +11,11 @@ import {
   type OutgoingMention,
 } from "./markdown";
 import {
+  extractEditPreservedHtml,
   extractUserIdFromMri,
   isDisplayableMessage,
   parseChatsvcMessage,
+  parseJsonProperty,
   type MessageView,
   type RawChatsvcMessage,
 } from "./message-parser";
@@ -97,6 +99,26 @@ export interface SendMessageResult {
   not_mentioned?: string[];
   images_uploaded: number;
   images?: Array<{ filename: string; mime_type: string; bytes: number }>;
+}
+
+export interface EditMessageOptions {
+  conversationId: string;
+  messageId: string;
+  text: string;
+  threadRootId?: string;
+  mentions?: Array<{ userId: string; name: string }>;
+  dryRun?: boolean;
+}
+
+export interface EditMessageResult {
+  conversation_id: string;
+  message_id: string;
+  dry_run?: boolean;
+  html?: string;
+  previous_text: string;
+  mentions: Array<{ user_id: string; name: string }>;
+  not_mentioned?: string[];
+  images_kept: number;
 }
 
 interface RawConversation {
@@ -992,27 +1014,16 @@ export class ChatsClient {
     };
   }
 
-  async sendMessage(opts: SendMessageOptions): Promise<SendMessageResult> {
-    const text = opts.text.trim();
-    if (!text) {
-      throw new Error("Message text cannot be empty");
-    }
-    const isChannel = isChannelId(opts.conversationId);
-    if (opts.subject && (!isChannel || opts.replyToMessageId)) {
-      throw new Error("--subject is only valid for a new top-level channel post");
-    }
-
-    const imageList = opts.images ?? [];
-    if (imageList.length > 4) {
-      throw new Error("At most 4 images can be attached per message");
-    }
-    const validatedImages = imageList.map((img) => validateImageUpload(img.bytes, img.filename));
-
-    const baseUrl = await this.conversationsBaseUrl();
-    const me = await this.ensureMyIdentity();
-
-    // Resolve explicit + auto @mentions
-    const explicitMentions = opts.mentions ?? [];
+  /**
+   * Explicit mentions, plus an automatic one for each chat member (or `extraCandidates` entry)
+   * whose `@Display Name` appears in the text.
+   */
+  private async resolveMentions(
+    conversationId: string,
+    text: string,
+    explicitMentions: Array<{ userId: string; name: string }> = [],
+    extraCandidates: ChatMemberInfo[] = [],
+  ): Promise<OutgoingMention[]> {
     const resolvedMentions: OutgoingMention[] = explicitMentions.map((m, idx) => ({
       id: idx,
       userId: m.userId,
@@ -1024,14 +1035,14 @@ export class ChatsClient {
       let members: ChatMemberInfo[] = [];
       try {
         const region = await this.session.getRegion();
-        const info = await this.getChatAggregatorInfo(region, opts.conversationId);
+        const info = await this.getChatAggregatorInfo(region, conversationId);
         members = info.members;
       } catch {
         // Fallback: no member auto-lookup
       }
 
       const explicitNames = new Set(resolvedMentions.map((m) => m.name.toLowerCase()));
-      for (const member of members) {
+      for (const member of [...extraCandidates, ...members]) {
         if (!member.display_name) continue;
         if (explicitNames.has(member.display_name.toLowerCase())) continue;
         // Teams display names sometimes carry doubled spaces ("Jane  Doe"); match any run of
@@ -1053,6 +1064,29 @@ export class ChatsClient {
         }
       }
     }
+    return resolvedMentions;
+  }
+
+  async sendMessage(opts: SendMessageOptions): Promise<SendMessageResult> {
+    const text = opts.text.trim();
+    if (!text) {
+      throw new Error("Message text cannot be empty");
+    }
+    const isChannel = isChannelId(opts.conversationId);
+    if (opts.subject && (!isChannel || opts.replyToMessageId)) {
+      throw new Error("--subject is only valid for a new top-level channel post");
+    }
+
+    const imageList = opts.images ?? [];
+    if (imageList.length > 4) {
+      throw new Error("At most 4 images can be attached per message");
+    }
+    const validatedImages = imageList.map((img) => validateImageUpload(img.bytes, img.filename));
+
+    const baseUrl = await this.conversationsBaseUrl();
+    const me = await this.ensureMyIdentity();
+
+    const resolvedMentions = await this.resolveMentions(opts.conversationId, text, opts.mentions);
 
     let html = markdownToTeamsHtml(text);
     const {
@@ -1198,6 +1232,128 @@ export class ChatsClient {
       ...(notMentioned.length > 0 ? { not_mentioned: notMentioned } : {}),
       images_uploaded: amsRefs.length,
     };
+  }
+
+  /**
+   * Replaces the text of one of the user's own messages. chatsvc overwrites the whole message, so
+   * everything the new Markdown can't express (quoted reply, images, files, cards, subject) is
+   * carried over from the original.
+   */
+  async editMessage(opts: EditMessageOptions): Promise<EditMessageResult> {
+    const text = opts.text.trim();
+    if (!text) {
+      throw new Error("Message text cannot be empty");
+    }
+    const messageId = opts.messageId.trim();
+    if (!/^\d+$/.test(messageId)) {
+      throw new Error(`Invalid message ID "${opts.messageId}". Expected a numeric Teams message ID.`);
+    }
+
+    const baseUrl = await this.conversationsBaseUrl();
+    const me = await this.ensureMyIdentity();
+    const targetConv = opts.threadRootId
+      ? `${opts.conversationId};messageid=${opts.threadRootId}`
+      : opts.conversationId;
+    const url = `${baseUrl}/${encodeComponent(targetConv)}/messages/${encodeComponent(messageId)}`;
+
+    const { body: raw } = await this.session.request<RawChatsvcMessage>(`${url}?${VIEW}`, SCOPES.ic3);
+    const props = raw?.properties ?? {};
+    if (!raw || typeof raw !== "object" || props.deletetime) {
+      throw new Error(`Cannot edit message ${messageId}: it is missing or deleted.`);
+    }
+    const senderId = extractUserIdFromMri(raw.from);
+    if (!me.userId) {
+      throw new Error(`Cannot edit message ${messageId}: could not determine the signed-in user.`);
+    }
+    if (senderId?.toLowerCase() !== me.userId.toLowerCase()) {
+      throw new Error(`Cannot edit message ${messageId}: you can only edit your own messages.`);
+    }
+    const forwarded = parseJsonProperty<unknown[]>(props.forwardedMessages);
+    if (
+      (raw.messagetype !== "RichText/Html" && raw.messagetype !== "Text") ||
+      (Array.isArray(forwarded) && forwarded.length > 0)
+    ) {
+      throw new Error(`Cannot edit message ${messageId}: only regular text messages can be edited.`);
+    }
+
+    const previous = parseChatsvcMessage(raw);
+    const { quoteHtml, imageTags } =
+      raw.messagetype === "Text"
+        ? { quoteHtml: "", imageTags: [] }
+        : extractEditPreservedHtml(raw.content ?? "");
+
+    // Channels have no member lookup, so also match the people the original message mentioned.
+    const originalMentions = parseJsonProperty<Array<{ displayName?: string; mri?: string }>>(
+      props.mentions,
+    );
+    const mentionCandidates = (Array.isArray(originalMentions) ? originalMentions : []).flatMap((m) =>
+      m.displayName && m.mri?.startsWith("8:")
+        ? [{ user_id: m.mri.replace(/^8:orgid:/, ""), display_name: m.displayName }]
+        : [],
+    );
+    const resolvedMentions = await this.resolveMentions(
+      opts.conversationId,
+      text,
+      opts.mentions,
+      mentionCandidates,
+    );
+    const { html, propertiesMentions, matched, notMentioned } = applyChatsvcMentions(
+      markdownToTeamsHtml(text),
+      resolvedMentions,
+    );
+    const content = quoteHtml + html + imageTags.map((tag) => `<p>${tag}</p>`).join("");
+
+    const result: EditMessageResult = {
+      conversation_id: targetConv,
+      message_id: messageId,
+      previous_text: previous.text,
+      mentions: matched.map((m) => ({ user_id: m.userId, name: m.name })),
+      ...(notMentioned.length > 0 ? { not_mentioned: notMentioned } : {}),
+      images_kept: imageTags.length,
+    };
+    if (opts.dryRun) {
+      return { ...result, dry_run: true, html: content };
+    }
+
+    // chatsvc returns these as JSON strings or parsed arrays; write them as strings, like sendMessage.
+    const asJsonString = (value: unknown): string =>
+      typeof value === "string" && value ? value : JSON.stringify(value || []);
+    const quoted = parseJsonProperty<Array<{ messageId?: unknown; sender?: unknown; time?: unknown }>>(
+      props.qtdMsgs,
+    );
+
+    await this.session.request(url, SCOPES.ic3, {
+      method: "PUT",
+      body: {
+        id: messageId,
+        type: "Message",
+        conversationid: targetConv,
+        ...(raw.clientmessageid ? { clientmessageid: raw.clientmessageid } : {}),
+        content,
+        messagetype: "RichText/Html",
+        contenttype: "text",
+        imdisplayname: raw.imdisplayname || me.displayName,
+        amsreferences: Array.isArray(raw.amsreferences) ? raw.amsreferences : [],
+        properties: {
+          importance: props.importance ?? "",
+          subject: props.subject ?? "",
+          title: props.title ?? "",
+          links: "[]",
+          mentions: propertiesMentions,
+          files: asJsonString(props.files),
+          cards: asJsonString(props.cards),
+          qtdMsgs: JSON.stringify(
+            (Array.isArray(quoted) ? quoted : []).map((q) => ({
+              messageId: String(q.messageId),
+              sender: q.sender,
+              time: q.time,
+            })),
+          ),
+          formatVariant: "TEAMS",
+        },
+      },
+    });
+    return result;
   }
 
   async addReaction(opts: {

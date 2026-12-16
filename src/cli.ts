@@ -404,7 +404,15 @@ program
     }
   });
 
-// ─── send & react & image ─────────────────────────────────────────────────────
+// ─── send & edit & react & image ──────────────────────────────────────────────
+
+async function resolveMessageText(textArg: string | undefined): Promise<string> {
+  if (textArg && textArg !== "-") return textArg;
+  if (process.stdin.isTTY && !textArg) {
+    throw new Error("Provide message text as an argument or pipe it via stdin.");
+  }
+  return readStdinText();
+}
 
 program
   .command("send")
@@ -429,13 +437,7 @@ program
     },
   ) {
     const { session, opts } = makeSession(this);
-    let text = textArg;
-    if (!text || text === "-") {
-      if (process.stdin.isTTY && !text) {
-        throw new Error("Provide message text as an argument or pipe it via stdin.");
-      }
-      text = await readStdinText();
-    }
+    const text = await resolveMessageText(textArg);
 
     const mentions = cmdOpts.mention.map(parseMentionArg);
     const images = cmdOpts.image.map((filePath) => ({
@@ -486,6 +488,58 @@ program
           ),
         );
       }
+    }
+  });
+
+program
+  .command("edit")
+  .description("Replace the text of one of your own messages (pass '-' or pipe stdin to read message text)")
+  .argument("<conversation-id>", "Chat or channel conversation ID")
+  .argument("<message-id>", "ID of your message to edit")
+  .argument("[text]", "New message text (Markdown supported; omit or pass '-' to read stdin)")
+  .option("--thread <root-id>", "Channel thread root message ID (when editing a channel reply)")
+  .option("--mention <user_id:Name>", "Explicit @mention (repeatable)", collectList, [])
+  .option("--dry-run", "Render HTML & resolve mentions without editing")
+  .action(async function (
+    this: Command,
+    conversationId: string,
+    messageId: string,
+    textArg: string | undefined,
+    cmdOpts: { thread?: string; mention: string[]; dryRun?: boolean },
+  ) {
+    const { session, opts } = makeSession(this);
+    const result = await new ChatsClient(session).editMessage({
+      conversationId,
+      messageId,
+      text: await resolveMessageText(textArg),
+      threadRootId: cmdOpts.thread,
+      mentions: cmdOpts.mention.map(parseMentionArg),
+      dryRun: cmdOpts.dryRun,
+    });
+
+    if (opts.json) {
+      printJson(result);
+      return;
+    }
+    if (result.dry_run) {
+      console.log(style.yellow("Dry run (not edited):"));
+      console.log(`  target:   ${result.conversation_id} #${result.message_id}`);
+      console.log(`  previous: ${sanitizeInlineText(result.previous_text)}`);
+      console.log(`  html:     ${result.html}`);
+      if (result.mentions.length > 0) {
+        console.log(`  mentions: ${result.mentions.map((m) => `@${sanitizeInlineText(m.name)} (${sanitizeInlineText(m.user_id)})`).join(", ")}`);
+      }
+    } else {
+      console.log(
+        `${style.green("Edited")} ${style.cyan(result.conversation_id)} ${style.dim(`#${result.message_id}`)}`,
+      );
+    }
+    if (result.not_mentioned && result.not_mentioned.length > 0) {
+      console.error(
+        style.yellow(
+          `warning: explicit --mention not found in message text: ${result.not_mentioned.map(sanitizeInlineText).join(", ")}`,
+        ),
+      );
     }
   });
 

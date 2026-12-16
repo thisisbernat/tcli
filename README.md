@@ -60,7 +60,7 @@ tcli recent [--since 24h] [--limit 50] [--unread] [--kind chat,channel,meeting] 
 tcli search "release checklist" [--scope messages|all|people|chats|channels|files] [--in <conv-id>] [--from <user-id>] [--mentions-me] [--has-attachment] [--offset 0]
 ```
 
-### Sending, Reacting & Media
+### Sending, Editing, Reacting & Media
 
 ```bash
 tcli send <conversation-id> "Deploy **done** 🚀"
@@ -70,11 +70,15 @@ tcli send <channel-id> "Sounds good!" --reply-to <root-msg-id>
 tcli send <chat-id> "Hey @Jane Doe" --mention "<user-id>:Jane Doe" --image ./chart.png
 tcli send <chat-id> "Preview only" --dry-run
 
+tcli edit <conversation-id> <message-id> "Deploy **rolled back**" [--thread <root-id>] [--dry-run]
+
 tcli react <conversation-id> <message-id> "👍" [--thread <root-id>]
 tcli react <conversation-id> <message-id> "👍" --remove [--thread <root-id>]
 
 tcli image <conversation-id> <message-id> <image-id> [-o ./photo.png] [--thread <root-id>]
 ```
+
+> `tcli edit` works only on your own messages. It replaces the text and keeps the quoted reply, files, subject and images (moved after the text).
 
 > When `-o/--output` is omitted on `tcli image`, text mode writes `<image-id>.<ext>` into the current working directory, while `--json` returns base64 inline.
 
