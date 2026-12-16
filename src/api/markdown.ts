@@ -82,6 +82,13 @@ function renderInlineMarkdown(text: string): string {
     .join("");
 }
 
+/** Blank lines between two items of the same kind don't end a list; any other blank line does. */
+function skipBlankLinesBefore(item: RegExp, lines: string[], from: number): number {
+  let next = from;
+  while (next < lines.length && lines[next]!.trim() === "") next++;
+  return next < lines.length && item.test(lines[next]!) ? next : from;
+}
+
 /**
  * Converts Markdown into clean Teams RichText/Html.
  */
@@ -118,7 +125,7 @@ export function markdownToTeamsHtml(markdown: string): string {
       const items: string[] = [];
       while (i < lines.length && /^\s*[-*]\s+/.test(lines[i]!)) {
         items.push(`<li>${renderInlineMarkdown(lines[i]!.replace(/^\s*[-*]\s+/, ""))}</li>`);
-        i++;
+        i = skipBlankLinesBefore(/^\s*[-*]\s+/, lines, i + 1);
       }
       blocks.push(`<ul>${items.join("")}</ul>`);
       continue;
@@ -129,7 +136,7 @@ export function markdownToTeamsHtml(markdown: string): string {
       const items: string[] = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i]!)) {
         items.push(`<li>${renderInlineMarkdown(lines[i]!.replace(/^\s*\d+\.\s+/, ""))}</li>`);
-        i++;
+        i = skipBlankLinesBefore(/^\s*\d+\.\s+/, lines, i + 1);
       }
       blocks.push(`<ol>${items.join("")}</ol>`);
       continue;

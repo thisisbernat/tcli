@@ -109,6 +109,15 @@ describe("markdown and mentions", () => {
       '<strong>check <a href="https://example.com/_x_y_"><em>bold</em> link</a></strong>',
     );
   });
+
+  test("markdownToTeamsHtml keeps items separated by blank lines in one list", () => {
+    expect(markdownToTeamsHtml("1. a\n\n2. b\n\n\n3. c\n\nAfter")).toBe(
+      "<ol><li>a</li><li>b</li><li>c</li></ol><p>After</p>",
+    );
+    expect(markdownToTeamsHtml("- a\n\n- b\n\n1. c")).toBe(
+      "<ul><li>a</li><li>b</li></ul><ol><li>c</li></ol>",
+    );
+  });
 });
 
 describe("terminal escape sanitization", () => {
