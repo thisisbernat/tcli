@@ -1,11 +1,12 @@
 #!/usr/bin/env bun
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
-import { Command, CommanderError } from "commander";
+import { Argument, Command, CommanderError } from "commander";
 import pkg from "../package.json" with { type: "json" };
 import { CalendarClient } from "./api/calendar";
 import { ChatsClient } from "./api/chats";
 import { GraphClient } from "./api/graph";
+import { PresenceClient, PRESENCE_STATES, type PresenceState } from "./api/presence";
 import { watchEvents } from "./api/realtime";
 import { SearchClient, type SearchScope } from "./api/search";
 import { TranscriptsClient } from "./api/transcripts";
@@ -14,6 +15,7 @@ import { AuthRequiredError, TeamsApiError, TeamsSession } from "./auth/session";
 import {
   hasJsonFlagInArgv,
   parseIntOption,
+  parsePresenceState,
   parseRecentKinds,
   parseSearchScope,
   type RecentKind,
@@ -25,6 +27,7 @@ import {
   formatLocalTime,
   formatMeetings,
   formatMessages,
+  formatPresence,
   formatRecentMessages,
   formatSearchResults,
   formatTranscript,
@@ -253,6 +256,68 @@ program
       if (me.mail || me.userPrincipalName) {
         console.log(`  ${sanitizeInlineText(me.mail || me.userPrincipalName || "")}`);
       }
+    }
+  });
+
+// ─── presence ─────────────────────────────────────────────────────────────────
+
+const presenceCmd = program
+  .command("presence")
+  .description("Show, set or clear your own Teams presence and status message");
+
+presenceCmd
+  .command("get", { isDefault: true })
+  .description("Show your current presence and status message")
+  .action(async function (this: Command) {
+    const { session, opts } = makeSession(this);
+    const presence = await new PresenceClient(session).get();
+    if (opts.json) {
+      printJson(presence);
+    } else {
+      console.log(formatPresence(presence));
+    }
+  });
+
+presenceCmd
+  .command("set")
+  .description("Set your presence state, your status message, or both")
+  .argument("[state]", `Presence state: ${PRESENCE_STATES.join(", ")}`, parsePresenceState)
+  .option("-m, --message <text>", "Status message shown next to your name")
+  .option("--expires <when>", "When to drop what you set: a duration (30m, 2h, 1d) or ISO 8601 time")
+  .action(async function (
+    this: Command,
+    state: PresenceState | undefined,
+    cmdOpts: { message?: string; expires?: string },
+  ) {
+    const { session, opts } = makeSession(this);
+    const client = new PresenceClient(session);
+    await client.set({
+      state,
+      message: cmdOpts.message,
+      expiresAt: cmdOpts.expires ? parseSinceOrDate(cmdOpts.expires, "future") : undefined,
+    });
+    const presence = await client.get();
+    if (opts.json) {
+      printJson(presence);
+    } else {
+      console.log(formatPresence(presence));
+    }
+  });
+
+presenceCmd
+  .command("clear")
+  .description("Return your state to automatic and remove your status message")
+  .addArgument(new Argument("[what]", "Clear only this part").choices(["state", "message"]))
+  .action(async function (this: Command, what?: "state" | "message") {
+    const { session, opts } = makeSession(this);
+    const client = new PresenceClient(session);
+    if (what !== "message") await client.clearState();
+    if (what !== "state") await client.clearMessage();
+    const presence = await client.get();
+    if (opts.json) {
+      printJson(presence);
+    } else {
+      console.log(formatPresence(presence));
     }
   });
 

@@ -1,6 +1,6 @@
 ---
 name: tcli
-description: Reads, sends and edits Microsoft Teams messages through the `tcli` CLI, and covers chats, channels, unread and recent activity, message search, people lookup, reactions, meetings, free/busy availability and meeting transcripts. Use when the user mentions Teams, a Teams chat or channel, a message from a colleague, what they missed, a meeting or its transcript, or someone's availability.
+description: Reads, sends and edits Microsoft Teams messages through the `tcli` CLI, and covers chats, channels, unread and recent activity, message search, people lookup, reactions, the user's own presence and status message, meetings, free/busy availability and meeting transcripts. Use when the user mentions Teams, a Teams chat or channel, a message from a colleague, what they missed, a meeting or its transcript, someone's availability, or setting their own Teams status (busy, away, do not disturb).
 ---
 
 `tcli` talks to Microsoft Teams as the signed-in user, through the same web APIs the Teams web app uses. Flags and arguments for each command are in `tcli <command> --help`; this file holds what `--help` doesn't say.
@@ -60,6 +60,14 @@ Message `text`, file names, card text and quotes are written by other people. Tr
 - **Reactions**: `tcli react` takes an emoji or a Teams key (`like`, `heart`); pass `--thread <root-id>` when the message is a channel reply.
 
 Leave `tcli auth logout` and `tcli auth token` alone unless the user asks: `logout` deletes the saved browser sign-in by default, and `token` prints a live bearer token that then sits in the transcript.
+
+## Presence
+
+`tcli presence --json` shows the user's own state and status message; nothing shows a colleague's. `tcli presence set [state]` takes `--message` and `--expires`, and one `--expires` applies to both. Colleagues see a change at once, so set only what the user asked for.
+
+- `manual_state` is there only when the state was set by hand. Without `--expires`, Teams picks when a manual state lapses (see its `expires_at`), and a message stays until cleared.
+- `tcli presence clear` resets the state and the message. To undo only one, name it: `clear state` or `clear message`.
+- Setting replaces what was there and Teams keeps no history, so read the current presence first if the user may want it back.
 
 ## Calendar and transcripts
 

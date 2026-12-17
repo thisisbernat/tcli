@@ -1,4 +1,5 @@
 import { InvalidArgumentError } from "commander";
+import { PRESENCE_STATES, type PresenceState } from "./api/presence";
 import type { SearchScope } from "./api/search";
 
 export type RecentKind = "chat" | "channel" | "meeting";
@@ -58,6 +59,20 @@ export function parseSearchScope(raw: string): SearchScope {
     throw new InvalidArgumentError(`use one of: ${VALID_SEARCH_SCOPES.join(", ")}`);
   }
   return normalized as SearchScope;
+}
+
+const PRESENCE_STATE_ALIASES: Record<string, PresenceState> = {
+  donotdisturb: "dnd",
+  berightback: "brb",
+};
+
+export function parsePresenceState(raw: string): PresenceState {
+  const normalized = raw.toLowerCase().replace(/[\s_-]+/g, "");
+  const state = PRESENCE_STATE_ALIASES[normalized] ?? normalized;
+  if (!(PRESENCE_STATES as readonly string[]).includes(state)) {
+    throw new InvalidArgumentError(`use one of: ${PRESENCE_STATES.join(", ")}`);
+  }
+  return state as PresenceState;
 }
 
 /**

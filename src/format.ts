@@ -7,6 +7,7 @@ import type {
   RecentTruncationInfo,
 } from "./api/chats";
 import type { MessageView } from "./api/message-parser";
+import type { PresenceView } from "./api/presence";
 import type { WatchEvent } from "./api/realtime";
 import type { SearchResults } from "./api/search";
 import type { MeetingTranscript } from "./api/transcripts";
@@ -328,6 +329,24 @@ export function formatAvailability(people: PersonAvailability[]): string {
       return `${style.bold(email)}:\n${slots}`;
     })
     .join("\n\n");
+}
+
+export function formatPresence(p: PresenceView): string {
+  const until = (iso?: string) => (iso ? style.dim(` until ${formatLocalTime(iso)}`) : "");
+  const activity = p.activity !== p.availability ? ` (${sanitizeInlineText(p.activity)})` : "";
+  const origin = p.manual_state
+    ? `${style.dim(" · set manually")}${until(p.manual_state.expires_at)}`
+    : style.dim(" · automatic");
+  const lines = [`${style.bold(sanitizeInlineText(p.availability))}${activity}${origin}`];
+  // A manual state can be overridden, e.g. by a call, so name it when it isn't what shows.
+  if (p.manual_state && p.manual_state.availability !== p.availability) {
+    lines.push(`  manual state: ${sanitizeInlineText(p.manual_state.availability)}`);
+  }
+  if (p.status_message) {
+    lines.push(`  message: ${sanitizeInlineText(p.status_message.text)}${until(p.status_message.expires_at)}`);
+  }
+  if (p.out_of_office) lines.push(`  ${style.yellow("out of office")}`);
+  return lines.join("\n");
 }
 
 export function formatTranscript(t: MeetingTranscript): string {

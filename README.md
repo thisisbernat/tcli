@@ -50,6 +50,16 @@ tcli auth logout [--keep-profile]     # Sign out (clear tokens & browser profile
 tcli me                               # Show current user
 ```
 
+### Presence
+
+```bash
+tcli presence                                # Show your presence and status message
+tcli presence set busy                       # available, busy, dnd, brb, away or offline
+tcli presence set dnd --message "Heads down" --expires 2h
+tcli presence set --message "In Lisbon this week"
+tcli presence clear [state|message]          # Back to automatic, and remove the message
+```
+
 ### Chats, Channels & Messages
 
 ```bash
