@@ -117,6 +117,18 @@ tcli transcript <meeting-chat-id>
 ln -s "$PWD/skills/tcli" ~/.claude/skills/tcli
 ```
 
+### Raycast extension
+
+[`raycast/`](raycast) is a Raycast extension for macOS that runs `tcli` underneath: **Set Presence**, **Chats**, **Search Messages** and **Today's Meetings**. It isn't in the Raycast Store. With `tcli` installed and signed in, load it from a checkout:
+
+```bash
+cd raycast
+npm ci
+npm run dev   # loads it into Raycast; stop it with Ctrl+C and the extension stays
+```
+
+After pulling changes to it, run `npm run dev` again.
+
 ### Environment Variables
 
 - `TCLI_CONFIG_DIR`: Override config directory (default: `$XDG_CONFIG_HOME/tcli` or `~/.config/tcli`).

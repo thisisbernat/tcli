@@ -1,0 +1,73 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "tcli",
+  "title": "Teams (tcli)",
+  "description": "Microsoft Teams presence, chats, message search and meetings through the tcli command line tool",
+  "icon": "icon.png",
+  "author": "thisisbernat",
+  "platforms": ["macOS"],
+  "categories": ["Communication"],
+  "license": "MIT",
+  "private": true,
+  "commands": [
+    {
+      "name": "set-presence",
+      "title": "Set Presence",
+      "subtitle": "Teams",
+      "description": "Set your Teams presence and status message, with an optional expiry",
+      "mode": "view",
+      "keywords": ["status", "busy", "away", "available", "dnd"]
+    },
+    {
+      "name": "chats",
+      "title": "Chats",
+      "subtitle": "Teams",
+      "description": "Browse your Teams chats, unread first, then read, reply or open them in Teams",
+      "mode": "view",
+      "keywords": ["unread", "messages", "reply"]
+    },
+    {
+      "name": "search-messages",
+      "title": "Search Messages",
+      "subtitle": "Teams",
+      "description": "Search messages across all your Teams chats and channels",
+      "mode": "view"
+    },
+    {
+      "name": "todays-meetings",
+      "title": "Today's Meetings",
+      "subtitle": "Teams",
+      "description": "See today's meetings and join them",
+      "mode": "view",
+      "keywords": ["calendar", "join", "call"]
+    }
+  ],
+  "preferences": [
+    {
+      "name": "tcliPath",
+      "title": "tcli Path",
+      "description": "Full path to the tcli binary. Leave empty to look in the Homebrew folders and ~/.local/bin.",
+      "type": "textfield",
+      "required": false,
+      "placeholder": "/opt/homebrew/bin/tcli"
+    }
+  ],
+  "scripts": {
+    "build": "ray build",
+    "dev": "ray develop",
+    "lint": "eslint src && prettier --check src",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@raycast/api": "~1.104.25",
+    "@raycast/utils": "^2.3.3"
+  },
+  "devDependencies": {
+    "@raycast/eslint-config": "^2.2.0",
+    "@types/node": "22.19.17",
+    "@types/react": "19.0.10",
+    "eslint": "^9.0.0",
+    "prettier": "^3.9.6",
+    "typescript": "^5.8.0"
+  }
+}
