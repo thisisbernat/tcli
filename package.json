@@ -1,6 +1,6 @@
 {
   "name": "tcli",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "description": "Microsoft Teams CLI using Teams web MSAL tokens",
   "license": "MIT",
