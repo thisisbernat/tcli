@@ -3,6 +3,7 @@ import {
   CdpConnection,
   TEAMS_ORIGINS,
   TEAMS_START_URL,
+  findLoginTab,
   findTeamsTab,
   hasLoginTab,
   listTargets,
@@ -22,6 +23,7 @@ export const DEFAULT_REGION = "emea";
 export const DEFAULT_TROUTER_HOST = "go-eu.trouter.teams.microsoft.com";
 const REFRESH_MARGIN_MS = 120_000;
 const MAX_THROTTLE_RETRIES = 3;
+const DEFAULT_LOGIN_BOUNCE_GRACE_MS = 10_000;
 
 export class AuthRequiredError extends Error {
   constructor(message: string) {
@@ -68,6 +70,8 @@ export interface SessionOptions {
   profileDir?: string;
   tenant?: string;
   verbose?: boolean;
+  launchBrowser?: typeof launchBrowser;
+  loginBounceGraceMs?: number;
 }
 
 export interface ApiRequestOptions {
@@ -95,6 +99,8 @@ export class TeamsSession {
   readonly browserPath?: string;
   readonly tenant?: string;
   readonly verbose: boolean;
+  private readonly browserLauncher: typeof launchBrowser;
+  private readonly loginBounceGraceMs: number;
 
   constructor(opts: SessionOptions = {}) {
     this.store = new TokenStore(opts.configDir, opts.profileDir);
@@ -102,6 +108,8 @@ export class TeamsSession {
     this.browserPath = opts.browserPath || process.env.TCLI_BROWSER || undefined;
     this.tenant = opts.tenant || process.env.TCLI_TENANT || undefined;
     this.verbose = Boolean(opts.verbose);
+    this.browserLauncher = opts.launchBrowser ?? launchBrowser;
+    this.loginBounceGraceMs = opts.loginBounceGraceMs ?? DEFAULT_LOGIN_BOUNCE_GRACE_MS;
   }
 
   private log(msg: string): void {
@@ -127,7 +135,7 @@ export class TeamsSession {
   }> {
     const notify = opts.onStatus ?? ((m: string) => console.error(m));
     const timeoutMs = opts.timeoutMs ?? 5 * 60 * 1000;
-    const launcher = opts.launchBrowser ?? launchBrowser;
+    const launcher = opts.launchBrowser ?? this.browserLauncher;
 
     let managed: ManagedBrowser | null = null;
     let endpoint = this.endpoint;
@@ -353,7 +361,7 @@ export class TeamsSession {
         throw new AuthRequiredError("Not signed in yet. Run `tcli auth login` first.");
       }
       this.log("launching headless browser to refresh MSAL tokens...");
-      managed = await launchBrowser({
+      managed = await this.browserLauncher({
         profileDir: this.store.profileDir,
         headless: true,
         startUrl: TEAMS_START_URL,
@@ -364,16 +372,54 @@ export class TeamsSession {
     }
 
     try {
-      const deadline = Date.now() + 35_000;
+      let deadline = Date.now() + 35_000;
       let lastResult: MsalAcquireResult | null = null;
       let lastError: unknown = null;
       let openedNewTab = false;
+      let triedSsoBounce = false;
+      let loginPageSeenAt: number | null = null;
+      let loginSsoCookieChecked = false;
+      let loginHasSsoCookie = false;
 
       while (Date.now() < deadline) {
+        if (managed?.hasExited()) {
+          throw new AuthRequiredError(
+            "Headless browser exited unexpectedly while refreshing Teams tokens. Run `tcli auth login`.",
+          );
+        }
+
         const targets = await listTargets(endpoint);
         let tab = findTeamsTab(targets);
 
         if (!tab && hasLoginTab(targets)) {
+          if (!this.endpoint) {
+            if (!triedSsoBounce && !loginSsoCookieChecked) {
+              loginSsoCookieChecked = true;
+              const loginTab = findLoginTab(targets);
+              if (loginTab?.webSocketDebuggerUrl) {
+                try {
+                  const loginCdp = await CdpConnection.connect(loginTab.webSocketDebuggerUrl);
+                  try {
+                    loginHasSsoCookie = await loginCdp.hasPersistentEntraSsoCookie();
+                  } finally {
+                    loginCdp.close();
+                  }
+                } catch {
+                  loginHasSsoCookie = false;
+                }
+              }
+            }
+            if (triedSsoBounce || loginHasSsoCookie) {
+              if (loginPageSeenAt === null) {
+                loginPageSeenAt = Date.now();
+                this.log("waiting briefly for silent Microsoft SSO redirect...");
+              }
+              if (Date.now() - loginPageSeenAt < this.loginBounceGraceMs) {
+                await Bun.sleep(500);
+                continue;
+              }
+            }
+          }
           throw new AuthRequiredError(
             "Teams redirected to the Microsoft login page. Run `tcli auth login` to sign in.",
           );
@@ -391,15 +437,16 @@ export class TeamsSession {
           continue;
         }
 
+        let pollDelayMs = 1000;
         const cdp = await CdpConnection.connect(tab.webSocketDebuggerUrl);
         try {
-          let result: MsalAcquireResult;
+          let result: MsalAcquireResult | null = null;
           try {
             result = await cdp.evaluate<MsalAcquireResult>(
               buildMsalAcquireExpression({
                 scopes,
                 marginMs: REFRESH_MARGIN_MS,
-                forceRefresh,
+                forceRefresh: forceRefresh && !triedSsoBounce,
                 tenant: this.tenant,
               }),
             );
@@ -408,27 +455,44 @@ export class TeamsSession {
             // localStorage is denied; keep polling until the deadline like login does.
             lastError = err;
             this.log(`refresh poll error at ${tab.url}: ${String(err)}`);
-            await Bun.sleep(1000);
-            continue;
           }
-          lastResult = result;
 
-          const firstWanted = result.results[0];
-          if (firstWanted?.token) {
-            if (!this.endpoint) {
-              await cdp.persistMsalKeyCookies();
+          if (result) {
+            lastResult = result;
+
+            const firstWanted = result.results[0];
+            if (firstWanted?.token) {
+              if (!this.endpoint) {
+                await cdp.persistMsalKeyCookies();
+              }
+              return result;
             }
-            return result;
-          }
-          if (result.needsLogin) {
-            throw new AuthRequiredError(
-              `Teams session needs interactive sign-in (${firstWanted?.refreshError || "sign-in required"}). Run \`tcli auth login\`.`,
-            );
+            if (result.needsLogin) {
+              if (!this.endpoint && !triedSsoBounce && (await cdp.hasPersistentEntraSsoCookie())) {
+                triedSsoBounce = true;
+                loginHasSsoCookie = true;
+                loginPageSeenAt = null;
+                deadline = Math.max(deadline, Date.now() + 30_000);
+                this.log("Teams session expired; attempting silent top-level SSO bounce...");
+                const origins: string[] = [...TEAMS_ORIGINS];
+                try {
+                  origins.push(new URL(tab.url).origin);
+                } catch {
+                  // ignore
+                }
+                await cdp.clearOriginSession(origins, TEAMS_START_URL);
+                pollDelayMs = 1500;
+              } else {
+                throw new AuthRequiredError(
+                  `Teams session needs interactive sign-in (${firstWanted?.refreshError || "sign-in required"}). Run \`tcli auth login\`.`,
+                );
+              }
+            }
           }
         } finally {
           cdp.close();
         }
-        await Bun.sleep(1000);
+        await Bun.sleep(pollDelayMs);
       }
 
       if (lastResult) return lastResult;

@@ -4,7 +4,12 @@ import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { buildChromeArgs, majorFromVersionOutput, type ManagedBrowser } from "../src/auth/browser";
 import { isLoginUrl, isTeamsAppUrl } from "../src/auth/cdp";
-import { KEY_LIFETIME_SECS, MSAL_KEY_COOKIE, persistedKeyCookies } from "../src/auth/msal-key";
+import {
+  KEY_LIFETIME_SECS,
+  MSAL_KEY_COOKIE,
+  hasPersistentEntraSsoCookie,
+  persistedKeyCookies,
+} from "../src/auth/msal-key";
 import { buildMsalAcquireExpression, type MsalAcquireResult } from "../src/auth/msal-script";
 import { SCOPES, mayCarryCredentials, resolveScopeAlias } from "../src/auth/scopes";
 import {
@@ -78,6 +83,61 @@ describe("msal_key cookie persistence", () => {
 
   test("returns null when no MSAL key cookie is present", () => {
     expect(persistedKeyCookies([{ name: "foo", value: "bar", domain: "teams.cloud.microsoft" }], NOW)).toBeNull();
+  });
+
+  test("hasPersistentEntraSsoCookie detects valid non-expired ESTSAUTHPERSISTENT on login.microsoftonline.com", () => {
+    expect(
+      hasPersistentEntraSsoCookie(
+        [
+          {
+            name: "ESTSAUTHPERSISTENT",
+            value: "opaque",
+            domain: ".login.microsoftonline.com",
+            expires: NOW + 3600,
+          },
+        ],
+        NOW,
+      ),
+    ).toBe(true);
+    expect(
+      hasPersistentEntraSsoCookie(
+        [
+          {
+            name: "ESTSAUTHPERSISTENT",
+            value: "opaque",
+            domain: ".login.microsoftonline.com",
+            expires: NOW - 10,
+          },
+        ],
+        NOW,
+      ),
+    ).toBe(false);
+    expect(
+      hasPersistentEntraSsoCookie(
+        [
+          {
+            name: "ESTSAUTH",
+            value: "opaque",
+            domain: ".login.microsoftonline.com",
+            expires: -1,
+          },
+        ],
+        NOW,
+      ),
+    ).toBe(false);
+    expect(
+      hasPersistentEntraSsoCookie(
+        [
+          {
+            name: "ESTSAUTHPERSISTENT",
+            value: "opaque",
+            domain: "evil.login.microsoftonline.com",
+            expires: NOW + 3600,
+          },
+        ],
+        NOW,
+      ),
+    ).toBe(false);
   });
 });
 
@@ -550,6 +610,439 @@ describe("TeamsSession.login stale-session recovery and browser-close handling",
       ).rejects.toThrow(/Browser window was closed before Microsoft Teams sign-in completed/);
       expect(closed).toBe(true);
       expect(Date.now() - startedAt).toBeLessThan(5_000);
+    } finally {
+      server.stop(true);
+      rmSync(configDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("TeamsSession headless silent top-level SSO bounce", () => {
+  test("recovers silently through login.microsoftonline.com when ESTSAUTHPERSISTENT is valid", async () => {
+    const configDir = mkdtempSync(join(tmpdir(), "tcli-sso-bounce-ok-"));
+    const clearedOrigins: string[] = [];
+    const navigatedUrls: string[] = [];
+    const persistedCookieNames: string[] = [];
+    let phase: "stale" | "login-redirect" | "recovered" = "stale";
+    let loginPollCount = 0;
+
+    const futureExp = Math.floor(Date.now() / 1000) + 3600;
+    const freshJwt = makeFakeJwt({
+      oid: "user-1",
+      tid: "tenant-1",
+      name: "Test User",
+      upn: "test@example.com",
+      exp: futureExp,
+    });
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, srv) {
+        const url = new URL(req.url);
+        if (url.pathname === "/json/list") {
+          if (phase === "login-redirect") {
+            loginPollCount++;
+            if (loginPollCount >= 2) {
+              phase = "recovered";
+            }
+            return Response.json([
+              {
+                id: "page-1",
+                type: "page",
+                url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?prompt=none",
+                webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/ws`,
+              },
+            ]);
+          }
+          return Response.json([
+            {
+              id: "page-1",
+              type: "page",
+              url: "https://teams.cloud.microsoft/",
+              webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/ws`,
+            },
+          ]);
+        }
+        if (url.pathname === "/ws" && srv.upgrade(req)) {
+          return undefined;
+        }
+        return new Response("not found", { status: 404 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as {
+            id: number;
+            method: string;
+            params?: Record<string, unknown>;
+          };
+          if (msg.method === "Runtime.evaluate") {
+            const expr = String(msg.params?.expression ?? "");
+            if (expr.includes("localStorage.clear")) {
+              ws.send(JSON.stringify({ id: msg.id, result: { result: { value: null } } }));
+              return;
+            }
+            if (phase === "stale") {
+              ws.send(
+                JSON.stringify({
+                  id: msg.id,
+                  result: {
+                    result: {
+                      value: {
+                        activeHome: "user-1.tenant-1",
+                        homeTenant: "tenant-1",
+                        needsLogin: true,
+                        page: {
+                          url: "https://teams.cloud.microsoft/",
+                          visibility: "visible",
+                          plain: 1,
+                          sealed: 0,
+                          opened: 0,
+                          refreshTokenCount: 0,
+                        },
+                        results: [
+                          {
+                            resource: SCOPES.ic3.resource,
+                            scope: SCOPES.ic3.name,
+                            token: null,
+                            expiresOn: 0,
+                            scopes: [],
+                            refreshError: "interaction_required: Teams web asks to sign in again (InteractionRequired)",
+                          },
+                        ],
+                      },
+                    },
+                  },
+                }),
+              );
+              return;
+            }
+            ws.send(
+              JSON.stringify({
+                id: msg.id,
+                result: {
+                  result: {
+                    value: {
+                      activeHome: "user-1.tenant-1",
+                      homeTenant: "tenant-1",
+                      needsLogin: false,
+                      page: {
+                        url: "https://teams.cloud.microsoft/",
+                        visibility: "visible",
+                        plain: 1,
+                        sealed: 1,
+                        opened: 1,
+                        refreshTokenCount: 1,
+                      },
+                      results: [
+                        {
+                          resource: SCOPES.ic3.resource,
+                          scope: SCOPES.ic3.name,
+                          token: freshJwt,
+                          expiresOn: futureExp * 1000,
+                          scopes: ["Teams.AccessAsUser.All"],
+                          refreshError: null,
+                        },
+                      ],
+                    },
+                  },
+                },
+              }),
+            );
+            return;
+          }
+          if (msg.method === "Storage.getCookies") {
+            ws.send(
+              JSON.stringify({
+                id: msg.id,
+                result: {
+                  cookies: [
+                    {
+                      name: "ESTSAUTHPERSISTENT",
+                      value: "persistent-sso",
+                      domain: ".login.microsoftonline.com",
+                      expires: futureExp + 86400 * 89,
+                    },
+                    {
+                      name: MSAL_KEY_COOKIE,
+                      value: '{"id":"k2","key":"secret"}',
+                      domain: "teams.cloud.microsoft",
+                      path: "/",
+                      expires: -1,
+                    },
+                  ],
+                },
+              }),
+            );
+            return;
+          }
+          if (msg.method === "Storage.setCookies") {
+            const cookies = (msg.params?.cookies as Array<{ name?: string }>) ?? [];
+            for (const c of cookies) {
+              if (c.name) persistedCookieNames.push(c.name);
+            }
+            ws.send(JSON.stringify({ id: msg.id, result: {} }));
+            return;
+          }
+          if (msg.method === "Storage.clearDataForOrigin") {
+            clearedOrigins.push(String(msg.params?.origin ?? ""));
+            ws.send(JSON.stringify({ id: msg.id, result: {} }));
+            return;
+          }
+          if (msg.method === "Page.navigate") {
+            navigatedUrls.push(String(msg.params?.url ?? ""));
+            phase = "login-redirect";
+            ws.send(JSON.stringify({ id: msg.id, result: { frameId: "f1" } }));
+            return;
+          }
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        },
+      },
+    });
+
+    try {
+      const session = new TeamsSession({
+        configDir,
+        loginBounceGraceMs: 5_000,
+        launchBrowser: async (): Promise<ManagedBrowser> => ({
+          endpoint: `http://127.0.0.1:${server.port}`,
+          port: server.port!,
+          headless: true,
+          hasExited: () => false,
+          close: async () => {},
+        }),
+      });
+      session.store.hasProfile = () => true;
+
+      const token = await session.getToken(SCOPES.ic3);
+      expect(token).toBe(freshJwt);
+      expect(clearedOrigins).toContain("https://teams.cloud.microsoft");
+      expect(clearedOrigins).toContain("https://teams.microsoft.com");
+      expect(clearedOrigins.some((o) => o.includes("login.microsoftonline.com"))).toBe(false);
+      expect(navigatedUrls).toEqual(["https://teams.cloud.microsoft/"]);
+      expect(loginPollCount).toBeGreaterThanOrEqual(2);
+      expect(persistedCookieNames).toContain(MSAL_KEY_COOKIE);
+    } finally {
+      server.stop(true);
+      rmSync(configDir, { recursive: true, force: true });
+    }
+  });
+
+  test("skips SSO bounce and fails immediately when ESTSAUTHPERSISTENT is absent", async () => {
+    const configDir = mkdtempSync(join(tmpdir(), "tcli-sso-bounce-nocookie-"));
+    let clearCalls = 0;
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, srv) {
+        const url = new URL(req.url);
+        if (url.pathname === "/json/list") {
+          return Response.json([
+            {
+              id: "page-1",
+              type: "page",
+              url: "https://teams.cloud.microsoft/",
+              webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/ws`,
+            },
+          ]);
+        }
+        if (url.pathname === "/ws" && srv.upgrade(req)) {
+          return undefined;
+        }
+        return new Response("not found", { status: 404 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as { id: number; method: string };
+          if (msg.method === "Runtime.evaluate") {
+            ws.send(
+              JSON.stringify({
+                id: msg.id,
+                result: {
+                  result: {
+                    value: {
+                      activeHome: "user-1.tenant-1",
+                      homeTenant: "tenant-1",
+                      needsLogin: true,
+                      page: {
+                        url: "https://teams.cloud.microsoft/",
+                        visibility: "visible",
+                        plain: 1,
+                        sealed: 0,
+                        opened: 0,
+                        refreshTokenCount: 0,
+                      },
+                      results: [
+                        {
+                          resource: SCOPES.ic3.resource,
+                          scope: SCOPES.ic3.name,
+                          token: null,
+                          expiresOn: 0,
+                          scopes: [],
+                          refreshError: "interaction_required: Teams web asks to sign in again (InteractionRequired)",
+                        },
+                      ],
+                    },
+                  },
+                },
+              }),
+            );
+            return;
+          }
+          if (msg.method === "Storage.getCookies") {
+            ws.send(JSON.stringify({ id: msg.id, result: { cookies: [] } }));
+            return;
+          }
+          if (msg.method === "Storage.clearDataForOrigin") {
+            clearCalls++;
+            ws.send(JSON.stringify({ id: msg.id, result: {} }));
+            return;
+          }
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        },
+      },
+    });
+
+    try {
+      const session = new TeamsSession({
+        configDir,
+        loginBounceGraceMs: 1_000,
+        launchBrowser: async (): Promise<ManagedBrowser> => ({
+          endpoint: `http://127.0.0.1:${server.port}`,
+          port: server.port!,
+          headless: true,
+          hasExited: () => false,
+          close: async () => {},
+        }),
+      });
+      session.store.hasProfile = () => true;
+
+      await expect(session.getToken(SCOPES.ic3)).rejects.toBeInstanceOf(AuthRequiredError);
+      expect(clearCalls).toBe(0);
+    } finally {
+      server.stop(true);
+      rmSync(configDir, { recursive: true, force: true });
+    }
+  });
+
+  test("fails with AuthRequiredError if SSO bounce stalls on interactive login page", async () => {
+    const configDir = mkdtempSync(join(tmpdir(), "tcli-sso-bounce-mfa-"));
+    let phase: "stale" | "mfa-prompt" = "stale";
+    const futureExp = Math.floor(Date.now() / 1000) + 3600;
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, srv) {
+        const url = new URL(req.url);
+        if (url.pathname === "/json/list") {
+          return Response.json([
+            {
+              id: "page-1",
+              type: "page",
+              url:
+                phase === "stale"
+                  ? "https://teams.cloud.microsoft/"
+                  : "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+              webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/ws`,
+            },
+          ]);
+        }
+        if (url.pathname === "/ws" && srv.upgrade(req)) {
+          return undefined;
+        }
+        return new Response("not found", { status: 404 });
+      },
+      websocket: {
+        message(ws, raw) {
+          const msg = JSON.parse(String(raw)) as {
+            id: number;
+            method: string;
+            params?: Record<string, unknown>;
+          };
+          if (msg.method === "Runtime.evaluate") {
+            const expr = String(msg.params?.expression ?? "");
+            if (expr.includes("localStorage.clear")) {
+              ws.send(JSON.stringify({ id: msg.id, result: { result: { value: null } } }));
+              return;
+            }
+            ws.send(
+              JSON.stringify({
+                id: msg.id,
+                result: {
+                  result: {
+                    value: {
+                      activeHome: "user-1.tenant-1",
+                      homeTenant: "tenant-1",
+                      needsLogin: true,
+                      page: {
+                        url: "https://teams.cloud.microsoft/",
+                        visibility: "visible",
+                        plain: 1,
+                        sealed: 0,
+                        opened: 0,
+                        refreshTokenCount: 0,
+                      },
+                      results: [
+                        {
+                          resource: SCOPES.ic3.resource,
+                          scope: SCOPES.ic3.name,
+                          token: null,
+                          expiresOn: 0,
+                          scopes: [],
+                          refreshError: "interaction_required: Teams web asks to sign in again (InteractionRequired)",
+                        },
+                      ],
+                    },
+                  },
+                },
+              }),
+            );
+            return;
+          }
+          if (msg.method === "Storage.getCookies") {
+            ws.send(
+              JSON.stringify({
+                id: msg.id,
+                result: {
+                  cookies: [
+                    {
+                      name: "ESTSAUTHPERSISTENT",
+                      value: "persistent-sso",
+                      domain: ".login.microsoftonline.com",
+                      expires: futureExp + 86400 * 89,
+                    },
+                  ],
+                },
+              }),
+            );
+            return;
+          }
+          if (msg.method === "Page.navigate") {
+            phase = "mfa-prompt";
+            ws.send(JSON.stringify({ id: msg.id, result: { frameId: "f1" } }));
+            return;
+          }
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+        },
+      },
+    });
+
+    try {
+      const session = new TeamsSession({
+        configDir,
+        loginBounceGraceMs: 600,
+        launchBrowser: async (): Promise<ManagedBrowser> => ({
+          endpoint: `http://127.0.0.1:${server.port}`,
+          port: server.port!,
+          headless: true,
+          hasExited: () => false,
+          close: async () => {},
+        }),
+      });
+      session.store.hasProfile = () => true;
+
+      await expect(session.getToken(SCOPES.ic3)).rejects.toThrow(
+        /Teams redirected to the Microsoft login page/,
+      );
     } finally {
       server.stop(true);
       rmSync(configDir, { recursive: true, force: true });

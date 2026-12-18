@@ -1,4 +1,4 @@
-import { persistedKeyCookies, type CdpCookie } from "./msal-key";
+import { hasPersistentEntraSsoCookie, persistedKeyCookies, type CdpCookie } from "./msal-key";
 
 export const TEAMS_START_URL = "https://teams.cloud.microsoft/";
 export const TEAMS_ORIGINS = [
@@ -53,6 +53,12 @@ export function findTeamsTab(targets: CdpTarget[]): CdpTarget | undefined {
 
 export function hasLoginTab(targets: CdpTarget[]): boolean {
   return targets.some((t) => t.type === "page" && isLoginUrl(t.url));
+}
+
+export function findLoginTab(targets: CdpTarget[]): CdpTarget | undefined {
+  return targets.find(
+    (t) => t.type === "page" && Boolean(t.webSocketDebuggerUrl) && isLoginUrl(t.url),
+  );
 }
 
 export async function listTargets(endpoint: string): Promise<CdpTarget[]> {
@@ -199,6 +205,15 @@ export class CdpConnection {
       if (!updated) return false;
       await this.send("Storage.setCookies", { cookies: updated });
       return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async hasPersistentEntraSsoCookie(): Promise<boolean> {
+    try {
+      const res = await this.send<{ cookies?: CdpCookie[] }>("Storage.getCookies", {});
+      return hasPersistentEntraSsoCookie(res.cookies ?? []);
     } catch {
       return false;
     }

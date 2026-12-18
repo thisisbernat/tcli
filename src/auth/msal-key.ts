@@ -96,3 +96,20 @@ export function persistedKeyCookies(
 
   return result.length > 0 ? result : null;
 }
+
+/**
+ * Checks whether the browser profile holds a non-expired persistent Microsoft Entra
+ * SSO cookie (`ESTSAUTHPERSISTENT` on `login.microsoftonline.com`), indicating that
+ * a silent top-level SSO bounce may succeed without interactive sign-in.
+ */
+export function hasPersistentEntraSsoCookie(
+  cookies: readonly CdpCookie[],
+  nowSecs: number = Math.floor(Date.now() / 1000),
+): boolean {
+  return cookies.some((cookie) => {
+    if (cookie.name !== "ESTSAUTHPERSISTENT" || !cookie.value) return false;
+    const domain = (cookie.domain ?? "").toLowerCase().replace(/^\.+/, "");
+    if (domain !== "login.microsoftonline.com") return false;
+    return typeof cookie.expires === "number" && cookie.expires > nowSecs;
+  });
+}
