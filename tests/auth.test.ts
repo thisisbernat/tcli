@@ -2,8 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { buildChromeArgs, majorFromVersionOutput } from "../src/auth/browser";
 import { isLoginUrl, isTeamsAppUrl } from "../src/auth/cdp";
 import { KEY_LIFETIME_SECS, MSAL_KEY_COOKIE, persistedKeyCookies } from "../src/auth/msal-key";
-import { mayCarryCredentials, resolveScopeAlias } from "../src/auth/scopes";
-import { extractRegionFromChatService } from "../src/auth/session";
+import { buildMsalAcquireExpression, type MsalAcquireResult } from "../src/auth/msal-script";
+import { SCOPES, mayCarryCredentials, resolveScopeAlias } from "../src/auth/scopes";
+import {
+  AuthRequiredError,
+  DEFAULT_REGION,
+  TeamsApiError,
+  TeamsSession,
+  extractRegionFromChatService,
+} from "../src/auth/session";
 import { decodeJwtClaims } from "../src/auth/store";
 
 describe("msal_key cookie persistence", () => {
@@ -138,5 +145,132 @@ describe("browser & session helpers", () => {
     expect(resolveScopeAlias("ic3").resource).toBe("https://ic3.teams.office.com");
     expect(resolveScopeAlias("https://contoso.sharepoint.com").name).toBe(".default");
     expect(() => resolveScopeAlias("unknown-resource")).toThrow();
+  });
+});
+
+async function evalMsalScript(
+  storage: Record<string, string>,
+  scopes = [SCOPES.spacesAuthz, SCOPES.ic3],
+): Promise<MsalAcquireResult> {
+  const keys = Object.keys(storage);
+  const localStorage = {
+    get length() {
+      return keys.length;
+    },
+    key(index: number) {
+      return keys[index] ?? null;
+    },
+    getItem(key: string) {
+      return Object.prototype.hasOwnProperty.call(storage, key) ? storage[key]! : null;
+    },
+  };
+  const window = {};
+  const document = { cookie: "", visibilityState: "visible" };
+  const location = { href: "https://teams.cloud.microsoft/" };
+  const expr = buildMsalAcquireExpression({
+    scopes,
+    marginMs: 120_000,
+    forceRefresh: false,
+  });
+  const runner = new Function(
+    "localStorage",
+    "window",
+    "document",
+    "location",
+    `return (${expr});`,
+  );
+  return (await runner(localStorage, window, document, location)) as MsalAcquireResult;
+}
+
+describe("MSAL page script sign-in detection", () => {
+  const OID = "92637ef7-918e-4545-8246-e20f853c1736";
+  const TID = "bb62e839-87f4-4ac7-87c8-e8cbc498f8a8";
+  const ACTIVE_KEY = "msal.5e3ce6c0-2b1f-4285-8d4b-75ee78787346.active-account-filters";
+
+  test("flags needsLogin and refreshError on UserAuthState InteractionRequired even with no refresh tokens", async () => {
+    const result = await evalMsalScript({
+      [ACTIVE_KEY]: JSON.stringify({ homeAccountId: `${OID}.${TID}` }),
+      [`tmp.auth.v1.${OID}.UserAuthState.UserAuthState`]: JSON.stringify({
+        item: {
+          state: "InteractionRequired",
+          reason: "InteractionRequired",
+          customError: { errorCode: "InteractionRequired" },
+        },
+      }),
+    });
+
+    expect(result.needsLogin).toBe(true);
+    expect(result.page.refreshTokenCount).toBe(0);
+    expect(result.results[0]?.token).toBeNull();
+    expect(result.results[0]?.refreshError).toContain("InteractionRequired");
+  });
+
+  test("flags needsLogin and refreshError on UserAuthState LoginError with no refresh tokens", async () => {
+    const result = await evalMsalScript({
+      [ACTIVE_KEY]: JSON.stringify({ homeAccountId: `${OID}.${TID}` }),
+      [`tmp.auth.v1.${OID}.UserAuthState.UserAuthState`]: JSON.stringify({
+        item: { state: "LoginError", reason: "LoginError" },
+      }),
+    });
+
+    expect(result.needsLogin).toBe(true);
+    expect(result.results[0]?.refreshError).toContain("LoginError");
+  });
+
+  test("ignores UserAuthState for a different account when activeHome is known", async () => {
+    const otherOid = "11111111-1111-1111-1111-111111111111";
+    const result = await evalMsalScript({
+      [ACTIVE_KEY]: JSON.stringify({ homeAccountId: `${OID}.${TID}` }),
+      [`tmp.auth.v1.${otherOid}.UserAuthState.UserAuthState`]: JSON.stringify({
+        item: { state: "InteractionRequired", reason: "InteractionRequired" },
+      }),
+    });
+
+    expect(result.needsLogin).toBe(false);
+    expect(result.results[0]?.refreshError).toBeNull();
+  });
+
+  test("still returns fresh AccessToken even if UserAuthState carries an old error", async () => {
+    const futureExp = Math.floor(Date.now() / 1000) + 3600;
+    const result = await evalMsalScript(
+      {
+        [ACTIVE_KEY]: JSON.stringify({ homeAccountId: `${OID}.${TID}` }),
+        [`tmp.auth.v1.${OID}.UserAuthState.UserAuthState`]: JSON.stringify({
+          item: { state: "InteractionRequired" },
+        }),
+        "msal.2|token": JSON.stringify({
+          credentialType: "AccessToken",
+          tokenType: "Bearer",
+          homeAccountId: `${OID}.${TID}`,
+          realm: TID,
+          expiresOn: String(futureExp),
+          target: "https://api.spaces.skype.com/Authorization.ReadWrite",
+          secret: "fresh-token",
+        }),
+      },
+      [SCOPES.spacesAuthz],
+    );
+
+    expect(result.results[0]?.token).toBe("fresh-token");
+  });
+});
+
+describe("TeamsSession.getRegion", () => {
+  test("rethrows AuthRequiredError instead of swallowing it and falling back to default region", async () => {
+    const session = new TeamsSession({ configDir: "/tmp/tcli-test-getregion-auth" });
+    session.getAuthz = async () => {
+      throw new AuthRequiredError("Teams session needs interactive sign-in. Run `tcli auth login`.");
+    };
+
+    await expect(session.getRegion()).rejects.toBeInstanceOf(AuthRequiredError);
+  });
+
+  test("falls back to DEFAULT_REGION on non-auth errors", async () => {
+    const session = new TeamsSession({ configDir: "/tmp/tcli-test-getregion-api" });
+    session.getAuthz = async () => {
+      throw new TeamsApiError(500, "https://teams.cloud.microsoft/api/authsvc/v1.0/authz", "boom");
+    };
+
+    expect(await session.getRegion()).toBe(DEFAULT_REGION);
   });
 });

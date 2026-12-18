@@ -97,17 +97,27 @@ export function buildMsalAcquireExpression(params: {
   const normalize = (value) => value.toLowerCase().replace(/\\/\\/+(?=[^/]*$)/, '/');
   const covers = (value, name) => value === name || value === name + '.all';
 
-  const teamsAsksForSignIn = () => {
+  const teamsSignInReason = (activeAccount) => {
+    const activeOid = activeAccount ? String(activeAccount).split('.')[0].toLowerCase() : null;
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i) || '';
-      if (
-        /^tmp\\.auth\\.v1\\..+\\.UserAuthState\\.UserAuthState$/.test(key) &&
-        (localStorage.getItem(key) || '').includes('"LoginError"')
-      ) {
-        return true;
-      }
+      const match = /^tmp\\.auth\\.v1\\.([^.]+)\\.UserAuthState\\.UserAuthState$/.exec(key);
+      if (!match) continue;
+      const keyId = match[1].toLowerCase();
+      if (activeOid && keyId !== activeOid && keyId !== 'global') continue;
+      const raw = localStorage.getItem(key) || '';
+      try {
+        const parsed = JSON.parse(raw);
+        const item = parsed && typeof parsed === 'object' ? parsed.item || parsed : null;
+        for (const field of ['state', 'reason']) {
+          const val = item && typeof item[field] === 'string' ? item[field] : '';
+          if (val === 'LoginError' || val === 'InteractionRequired') return val;
+        }
+      } catch {}
+      if (raw.includes('"LoginError"')) return 'LoginError';
+      if (raw.includes('"InteractionRequired"')) return 'InteractionRequired';
     }
-    return false;
+    return null;
   };
 
   const entries = [];
@@ -163,6 +173,8 @@ export function buildMsalAcquireExpression(params: {
     (entries[0] && homeTenantOf(entries[0])) ||
     null;
 
+  const signInReason = teamsSignInReason(activeHome);
+
   const cache = (window.__tcliTokens = window.__tcliTokens || {});
 
   const acquireOne = async (resource, scope) => {
@@ -207,8 +219,8 @@ export function buildMsalAcquireExpression(params: {
     }
 
     let refreshError = null;
-    if (!token && !tenant && !refreshTokens.length && ownRefreshTokens.length && teamsAsksForSignIn()) {
-      refreshError = 'interaction_required: Teams web asks to sign in again';
+    if (!token && !refreshTokens.length && signInReason) {
+      refreshError = 'interaction_required: Teams web asks to sign in again (' + signInReason + ')';
     }
     const refused = () => /invalid_grant|interaction_required/.test(refreshError || '');
 
@@ -259,7 +271,7 @@ export function buildMsalAcquireExpression(params: {
   }
 
   const needsLogin =
-    teamsAsksForSignIn() ||
+    Boolean(signInReason) ||
     results.some((r) => /invalid_grant|interaction_required/.test(r.refreshError || ''));
 
   return {

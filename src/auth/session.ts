@@ -367,7 +367,7 @@ export class TeamsSession {
           }
           if (result.needsLogin) {
             throw new AuthRequiredError(
-              `Teams session needs interactive sign-in (${firstWanted?.refreshError || "LoginError"}). Run \`tcli auth login\`.`,
+              `Teams session needs interactive sign-in (${firstWanted?.refreshError || "sign-in required"}). Run \`tcli auth login\`.`,
             );
           }
         } finally {
@@ -471,7 +471,10 @@ export class TeamsSession {
     try {
       const authz = await this.getAuthz();
       return authz.region || DEFAULT_REGION;
-    } catch {
+    } catch (err) {
+      if (err instanceof AuthRequiredError) {
+        throw err;
+      }
       return DEFAULT_REGION;
     }
   }
