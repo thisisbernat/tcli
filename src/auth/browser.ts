@@ -171,6 +171,7 @@ export interface ManagedBrowser {
   endpoint: string;
   port: number;
   headless: boolean;
+  hasExited(): boolean;
   close(): Promise<void>;
 }
 
@@ -287,6 +288,9 @@ export async function launchBrowser(opts: {
     endpoint,
     port,
     headless: opts.headless,
+    hasExited() {
+      return exitState.exited;
+    },
     async close() {
       if (exitState.exited) return;
       try {

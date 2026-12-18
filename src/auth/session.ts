@@ -1,6 +1,7 @@
 import { launchBrowser, type ManagedBrowser } from "./browser";
 import {
   CdpConnection,
+  TEAMS_ORIGINS,
   TEAMS_START_URL,
   findTeamsTab,
   hasLoginTab,
@@ -113,20 +114,27 @@ export class TeamsSession {
    * Interactive login: opens a visible browser window to Teams, waits for MSAL tokens,
    * persists the `msal.cache.encryption` cookie for 90 days, prefetches core tokens, and exits.
    */
-  async login(opts: { timeoutMs?: number; onStatus?: (msg: string) => void } = {}): Promise<{
+  async login(
+    opts: {
+      timeoutMs?: number;
+      onStatus?: (msg: string) => void;
+      launchBrowser?: typeof launchBrowser;
+    } = {},
+  ): Promise<{
     account: ReturnType<TokenStore["getAccount"]>;
     authz: CachedAuthz | null;
     tokenCount: number;
   }> {
     const notify = opts.onStatus ?? ((m: string) => console.error(m));
     const timeoutMs = opts.timeoutMs ?? 5 * 60 * 1000;
+    const launcher = opts.launchBrowser ?? launchBrowser;
 
     let managed: ManagedBrowser | null = null;
     let endpoint = this.endpoint;
 
     if (!endpoint) {
       notify("Opening browser for Microsoft Teams sign-in...");
-      managed = await launchBrowser({
+      managed = await launcher({
         profileDir: this.store.profileDir,
         headless: false,
         startUrl: TEAMS_START_URL,
@@ -142,12 +150,41 @@ export class TeamsSession {
       const deadline = Date.now() + timeoutMs;
       let acquired: MsalAcquireResult | null = null;
       let noticedLogin = false;
+      let resetStaleSession = false;
+      let seenPageTarget = false;
+      let consecutiveNoPages = 0;
+
+      const checkBrowserOpen = () => {
+        if (managed?.hasExited()) {
+          throw new AuthRequiredError(
+            "Browser window was closed before Microsoft Teams sign-in completed. Run `tcli auth login` to try again.",
+          );
+        }
+      };
 
       while (Date.now() < deadline) {
+        checkBrowserOpen();
+
         let targets;
         try {
           targets = await listTargets(endpoint);
         } catch {
+          checkBrowserOpen();
+          await Bun.sleep(500);
+          continue;
+        }
+
+        const hasPage = targets.some((t) => t.type === "page");
+        if (hasPage) {
+          seenPageTarget = true;
+          consecutiveNoPages = 0;
+        } else if (managed && seenPageTarget) {
+          consecutiveNoPages++;
+          if (consecutiveNoPages >= 3) {
+            throw new AuthRequiredError(
+              "Browser window was closed before Microsoft Teams sign-in completed. Run `tcli auth login` to try again.",
+            );
+          }
           await Bun.sleep(500);
           continue;
         }
@@ -163,6 +200,7 @@ export class TeamsSession {
           continue;
         }
 
+        let pollDelayMs = 1000;
         const cdp = await CdpConnection.connect(tab.webSocketDebuggerUrl);
         try {
           const result = await cdp.evaluate<MsalAcquireResult>(
@@ -174,19 +212,36 @@ export class TeamsSession {
             }),
           );
           const gotAny = result?.results?.some((r) => Boolean(r.token));
-          if (gotAny) {
+          if (gotAny && !result.needsLogin) {
             if (!this.endpoint) {
               await cdp.persistMsalKeyCookies();
             }
             acquired = result;
             break;
           }
+          if (result?.needsLogin) {
+            if (!this.endpoint && !resetStaleSession) {
+              resetStaleSession = true;
+              notify("Saved Teams session expired; clearing stale Teams cache and reloading sign-in...");
+              const origins: string[] = [...TEAMS_ORIGINS];
+              try {
+                origins.push(new URL(tab.url).origin);
+              } catch {
+                // ignore
+              }
+              await cdp.clearOriginSession(origins, TEAMS_START_URL);
+              pollDelayMs = 1500;
+            } else if (!noticedLogin) {
+              noticedLogin = true;
+              notify("Waiting for you to complete Microsoft sign-in in the browser window...");
+            }
+          }
         } catch (err) {
           this.log(`login poll error: ${String(err)}`);
         } finally {
           cdp.close();
         }
-        await Bun.sleep(1000);
+        await Bun.sleep(pollDelayMs);
       }
 
       if (!acquired) {

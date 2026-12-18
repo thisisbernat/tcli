@@ -204,6 +204,32 @@ export class CdpConnection {
     }
   }
 
+  async clearOriginSession(origins: readonly string[], reloadUrl: string): Promise<void> {
+    try {
+      await this.evaluate(
+        "(() => { try { localStorage.clear(); } catch {} try { sessionStorage.clear(); } catch {} })()",
+        5_000,
+      );
+    } catch {
+      // ignore if the page cannot be evaluated
+    }
+    for (const origin of new Set(origins)) {
+      try {
+        await this.send(
+          "Storage.clearDataForOrigin",
+          {
+            origin,
+            storageTypes: "cookies,local_storage,indexeddb,cache_storage,service_workers",
+          },
+          10_000,
+        );
+      } catch {
+        // best-effort per origin
+      }
+    }
+    await this.send("Page.navigate", { url: reloadUrl }, 15_000);
+  }
+
   close(): void {
     if (!this.closed) {
       this.closed = true;
