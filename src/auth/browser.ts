@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { createServer } from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
+import { CdpConnection } from "./cdp";
 import { prepareProfileDir } from "./store";
 
 const MACOS_BROWSERS = [
@@ -226,6 +227,22 @@ export async function waitForCdpReady(
   );
 }
 
+/** Asks the browser to quit through CDP. Returns false if it could not be asked. */
+async function requestBrowserClose(endpoint: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${endpoint}/json/version`, { signal: AbortSignal.timeout(1000) });
+    const { webSocketDebuggerUrl } = (await res.json()) as { webSocketDebuggerUrl?: string };
+    if (!webSocketDebuggerUrl) return false;
+    const cdp = await CdpConnection.connect(webSocketDebuggerUrl, 1000);
+    // The browser may drop the connection before it answers.
+    await cdp.send("Browser.close", {}, 2000).catch(() => {});
+    cdp.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function launchBrowser(opts: {
   profileDir: string;
   headless: boolean;
@@ -293,11 +310,14 @@ export async function launchBrowser(opts: {
     },
     async close() {
       if (exitState.exited) return;
-      try {
-        // Ask Chrome to close cleanly via SIGTERM so cookies & localStorage flush to disk.
-        child.kill("SIGTERM");
-      } catch {
-        return;
+      // Browser.close flushes cookies & localStorage to disk. SIGTERM alone loses recent
+      // cookies on some Linux builds, so it is only the fallback.
+      if (!(await requestBrowserClose(endpoint))) {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          return;
+        }
       }
       const deadline = Date.now() + 5000;
       while (!exitState.exited && Date.now() < deadline) {

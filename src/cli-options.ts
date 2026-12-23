@@ -61,6 +61,14 @@ export function parseSearchScope(raw: string): SearchScope {
   return normalized as SearchScope;
 }
 
+/** An SSH destination. A leading dash would reach ssh as an option. */
+export function parseSshHost(raw: string): string {
+  if (!raw || raw.startsWith("-") || /\s/.test(raw)) {
+    throw new InvalidArgumentError("must be an SSH destination, such as user@server or a Host from ~/.ssh/config");
+  }
+  return raw;
+}
+
 const PRESENCE_STATE_ALIASES: Record<string, PresenceState> = {
   donotdisturb: "dnd",
   berightback: "brb",

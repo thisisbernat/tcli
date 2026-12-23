@@ -53,6 +53,23 @@ export interface CdpCookieParam {
   sourcePort?: number;
 }
 
+/** Turns a cookie read over CDP into one that `Storage.setCookies` stores identically. */
+export function toCookieParam(cookie: CdpCookie, domain: string, expires: number): CdpCookieParam {
+  const param: Record<string, unknown> = { expires };
+  for (const field of CARRIED_FIELDS) {
+    if (cookie[field] !== undefined) {
+      param[field] = cookie[field];
+    }
+  }
+  if (domain.startsWith(".")) {
+    param.domain = domain;
+  } else {
+    // Host-only cookies must use `url` rather than `domain` so Chrome keeps them host-only.
+    param.url = `https://${domain}${typeof cookie.path === "string" ? cookie.path : "/"}`;
+  }
+  return param as unknown as CdpCookieParam;
+}
+
 export function persistedKeyCookies(
   cookies: CdpCookie[],
   nowSecs: number = Math.floor(Date.now() / 1000),
@@ -78,20 +95,7 @@ export function persistedKeyCookies(
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
 
-    const param: Record<string, unknown> = {};
-    for (const field of CARRIED_FIELDS) {
-      if (cookie[field] !== undefined) {
-        param[field] = cookie[field];
-      }
-    }
-    if (cookie.domain.startsWith(".")) {
-      param.domain = cookie.domain;
-    } else {
-      // Host-only cookies must use `url` rather than `domain` so Chrome keeps them host-only.
-      param.url = `https://${cookie.domain}${path}`;
-    }
-    param.expires = expires;
-    result.push(param as unknown as CdpCookieParam);
+    result.push(toCookieParam(cookie, cookie.domain, expires));
   }
 
   return result.length > 0 ? result : null;

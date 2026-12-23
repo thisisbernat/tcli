@@ -44,11 +44,26 @@ Every command supports `--json` for scripts and coding agents, plus `--tenant <i
 
 ```bash
 tcli auth login                       # Sign in via browser window
+tcli auth login --host my-server      # Sign in another machine over SSH (see below)
 tcli auth status                      # Check session & token cache health
 tcli auth token [graph|ic3|csa|spaces|calendar|substrate|presence]
 tcli auth logout [--keep-profile]     # Sign out (clear tokens & browser profile)
 tcli me                               # Show current user
 ```
+
+#### Signing in a machine without a screen
+
+`tcli auth login --host <ssh-host>` signs in `tcli` on another machine, such as a server, using a browser window on the one you run it from:
+
+```bash
+tcli auth login --host me@my-server
+```
+
+Sign in to Microsoft in the window and answer **Yes** to "Stay signed in?". The other machine needs a Chromium-based browser, which runs headless there, and a version of `tcli` with this feature. Both are checked before the window opens. If `tcli` is installed somewhere unusual there, pass its path with `--host-tcli <path>`.
+
+- The window uses a temporary profile, so this is a new Microsoft session. The machine you run it from keeps its own.
+- Only that session's Microsoft login cookies are sent, through SSH's standard input. They give access to your account, so use this only with machines you trust.
+- The other machine replaces its current session only after the new one works. From then on it renews its own tokens, until Microsoft's sign-in expires (the command prints the date).
 
 ### Presence
 

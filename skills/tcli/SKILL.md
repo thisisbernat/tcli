@@ -11,7 +11,7 @@ Pass `--json` on every call. It works before or after the subcommand, and the JS
 
 On failure the exit code is 1 and stderr carries one JSON line, `{"error": "<code>", "message": "..."}`:
 
-- `auth_required`: the session can't be refreshed silently. Signing in needs the human: `tcli auth login` opens a visible browser window and waits up to five minutes for them. Tell the user to run it (or, if they ask you to, start it in the background and tell them a window is waiting), then retry the command.
+- `auth_required`: the session can't be refreshed silently. Signing in needs the human: `tcli auth login` opens a visible browser window and waits up to five minutes for them. Tell the user to run it (or, if they ask you to, start it in the background and tell them a window is waiting), then retry the command. On a machine without a screen that can't work: have the user run `tcli auth login --host <this machine's SSH host>` on a computer that has one and can reach this machine over SSH.
 - `http_<status>`: Teams rejected the request. `http_403` and `http_404` usually mean a wrong or inaccessible ID; recheck it rather than retrying.
 - `invalid_arguments`: fix the call; `message` says what is wrong.
 - `error`: anything else; `message` is the cause.

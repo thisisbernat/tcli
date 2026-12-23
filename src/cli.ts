@@ -10,6 +10,7 @@ import { PresenceClient, PRESENCE_STATES, type PresenceState } from "./api/prese
 import { watchEvents } from "./api/realtime";
 import { SearchClient, type SearchScope } from "./api/search";
 import { TranscriptsClient } from "./api/transcripts";
+import { loginOnHost, receiveLogin, receiveLoginCheck } from "./auth/remote-login";
 import { resolveScopeAlias } from "./auth/scopes";
 import { AuthRequiredError, TeamsApiError, TeamsSession } from "./auth/session";
 import {
@@ -18,6 +19,7 @@ import {
   parsePresenceState,
   parseRecentKinds,
   parseSearchScope,
+  parseSshHost,
   type RecentKind,
 } from "./cli-options";
 import {
@@ -106,9 +108,40 @@ authCmd
   .command("login")
   .description("Sign in to Microsoft Teams via browser and cache MSAL session")
   .option("--timeout <seconds>", "Sign-in timeout in seconds (min 15)", parseIntOption(15), 300)
-  .action(async function (this: Command, cmdOpts: { timeout: number }) {
+  .option("--host <ssh-host>", "Sign in tcli on another machine over SSH, using a browser window on this one", parseSshHost)
+  .option("--host-tcli <path>", "With --host: path to tcli on that machine, if it isn't on its PATH")
+  .action(async function (
+    this: Command,
+    cmdOpts: { timeout: number; host?: string; hostTcli?: string },
+  ) {
     const { session, opts } = makeSession(this);
     const timeoutMs = cmdOpts.timeout * 1000;
+    if (cmdOpts.host) {
+      if (opts.endpoint || opts.profile || opts.tenant) {
+        throw new Error("--host can't be combined with --endpoint, --profile or --tenant.");
+      }
+      const remote = await loginOnHost({
+        host: cmdOpts.host,
+        hostTcli: cmdOpts.hostTcli,
+        browserPath: session.browserPath,
+        timeoutMs,
+        onStatus: (msg) => {
+          if (!opts.json) console.error(msg);
+        },
+      });
+      if (opts.json) {
+        printJson({ signed_in: true, host: cmdOpts.host, ...remote });
+      } else {
+        const who = sanitizeInlineText(remote.account.displayName || remote.account.email || "account");
+        console.log(style.green(`Signed in on ${cmdOpts.host} as ${style.bold(who)}`));
+        console.log(`  config:  ${sanitizeInlineText(remote.config_dir)}`);
+        console.log(`  expires: ${formatLocalTime(remote.session_expires_at)}`);
+      }
+      return;
+    }
+    if (cmdOpts.hostTcli) {
+      throw new Error("--host-tcli only works together with --host.");
+    }
     const result = await session.login({
       timeoutMs,
       onStatus: (msg) => {
@@ -136,6 +169,20 @@ authCmd
       }
       console.log(`  cached: ${result.tokenCount} token scopes in ${session.store.tokensPath}`);
     }
+  });
+
+// The other machine's half of `auth login --host`, which runs it over SSH.
+authCmd
+  .command("receive-login", { hidden: true })
+  .description("Store a Microsoft sign-in sent on stdin by `tcli auth login --host`")
+  .option("--check", "Only report whether this machine can receive a sign-in")
+  .action(async function (this: Command, cmdOpts: { check?: boolean }) {
+    const { opts } = makeSession(this);
+    // One line, so the sender can tell it from anything a shell profile prints.
+    const result = cmdOpts.check
+      ? receiveLoginCheck({ browserPath: opts.browser })
+      : await receiveLogin(await readStdinText(), { browserPath: opts.browser });
+    console.log(JSON.stringify(result));
   });
 
 authCmd
