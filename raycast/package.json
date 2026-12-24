@@ -1,6 +1,6 @@
 {
   "$schema": "https://www.raycast.com/schemas/extension.json",
-  "name": "tcli",
+  "name": "teams-cli",
   "title": "Teams",
   "description": "Microsoft Teams presence, chats, message search and meetings through the teams command line tool",
   "icon": "icon.png",
