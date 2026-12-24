@@ -320,16 +320,16 @@ describe("MSAL page script sign-in detection", () => {
 
 describe("TeamsSession.getRegion", () => {
   test("rethrows AuthRequiredError instead of swallowing it and falling back to default region", async () => {
-    const session = new TeamsSession({ configDir: "/tmp/tcli-test-getregion-auth" });
+    const session = new TeamsSession({ configDir: "/tmp/teams-cli-test-getregion-auth" });
     session.getAuthz = async () => {
-      throw new AuthRequiredError("Teams session needs interactive sign-in. Run `tcli auth login`.");
+      throw new AuthRequiredError("Teams session needs interactive sign-in. Run `teams auth login`.");
     };
 
     await expect(session.getRegion()).rejects.toBeInstanceOf(AuthRequiredError);
   });
 
   test("falls back to DEFAULT_REGION on non-auth errors", async () => {
-    const session = new TeamsSession({ configDir: "/tmp/tcli-test-getregion-api" });
+    const session = new TeamsSession({ configDir: "/tmp/teams-cli-test-getregion-api" });
     session.getAuthz = async () => {
       throw new TeamsApiError(500, "https://teams.cloud.microsoft/api/authsvc/v1.0/authz", "boom");
     };
@@ -345,7 +345,7 @@ function makeFakeJwt(payload: Record<string, unknown>): string {
 
 describe("TeamsSession.login stale-session recovery and browser-close handling", () => {
   test("clears stale Teams origin state and reloads when needsLogin is true even if a 24h token remains", async () => {
-    const configDir = mkdtempSync(join(tmpdir(), "tcli-login-reset-"));
+    const configDir = mkdtempSync(join(tmpdir(), "teams-cli-login-reset-"));
     const clearedOrigins: string[] = [];
     const navigatedUrls: string[] = [];
     let msalEvalCount = 0;
@@ -536,7 +536,7 @@ describe("TeamsSession.login stale-session recovery and browser-close handling",
   });
 
   test("aborts login immediately when the managed browser process exits", async () => {
-    const configDir = mkdtempSync(join(tmpdir(), "tcli-login-exit-"));
+    const configDir = mkdtempSync(join(tmpdir(), "teams-cli-login-exit-"));
     let exited = false;
 
     try {
@@ -567,7 +567,7 @@ describe("TeamsSession.login stale-session recovery and browser-close handling",
   });
 
   test("aborts login and closes browser when all page targets are closed (macOS red close button)", async () => {
-    const configDir = mkdtempSync(join(tmpdir(), "tcli-login-nopages-"));
+    const configDir = mkdtempSync(join(tmpdir(), "teams-cli-login-nopages-"));
     let listCalls = 0;
     let closed = false;
 
@@ -619,7 +619,7 @@ describe("TeamsSession.login stale-session recovery and browser-close handling",
 
 describe("TeamsSession headless silent top-level SSO bounce", () => {
   test("recovers silently through login.microsoftonline.com when ESTSAUTHPERSISTENT is valid", async () => {
-    const configDir = mkdtempSync(join(tmpdir(), "tcli-sso-bounce-ok-"));
+    const configDir = mkdtempSync(join(tmpdir(), "teams-cli-sso-bounce-ok-"));
     const clearedOrigins: string[] = [];
     const navigatedUrls: string[] = [];
     const persistedCookieNames: string[] = [];
@@ -828,7 +828,7 @@ describe("TeamsSession headless silent top-level SSO bounce", () => {
   });
 
   test("skips SSO bounce and fails immediately when ESTSAUTHPERSISTENT is absent", async () => {
-    const configDir = mkdtempSync(join(tmpdir(), "tcli-sso-bounce-nocookie-"));
+    const configDir = mkdtempSync(join(tmpdir(), "teams-cli-sso-bounce-nocookie-"));
     let clearCalls = 0;
 
     const server = Bun.serve({
@@ -925,7 +925,7 @@ describe("TeamsSession headless silent top-level SSO bounce", () => {
   });
 
   test("fails with AuthRequiredError if SSO bounce stalls on interactive login page", async () => {
-    const configDir = mkdtempSync(join(tmpdir(), "tcli-sso-bounce-mfa-"));
+    const configDir = mkdtempSync(join(tmpdir(), "teams-cli-sso-bounce-mfa-"));
     let phase: "stale" | "mfa-prompt" = "stale";
     const futureExp = Math.floor(Date.now() / 1000) + 3600;
 

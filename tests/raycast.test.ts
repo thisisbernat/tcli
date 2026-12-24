@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseTcliError } from "../raycast/src/lib/errors";
+import { parseTeamsError } from "../raycast/src/lib/errors";
 import { chatLink, desktopLink, isWebLink, messageLink } from "../raycast/src/lib/links";
 import { escapeMarkdown, messageMarkdown, messageSummary } from "../raycast/src/lib/text";
 import { expiresArg, groupMeetings, todayWindow } from "../raycast/src/lib/time";
@@ -23,11 +23,11 @@ type _Contract = [
 ];
 
 describe("raycast extension helpers", () => {
-  test("reads tcli's JSON error line, also after other stderr output", () => {
-    const err = parseTcliError('[tcli] debug\n{"error":"auth_required","message":"Sign in"}\n');
+  test("reads teams-cli's JSON error line, also after other stderr output", () => {
+    const err = parseTeamsError('[teams-cli] debug\n{"error":"auth_required","message":"Sign in"}\n');
     expect(err.code).toBe("auth_required");
     expect(err.message).toBe("Sign in");
-    expect(parseTcliError("boom").message).toBe("boom");
+    expect(parseTeamsError("boom").message).toBe("boom");
   });
 
   test("builds chat and channel links and hands only deep links to the desktop app", () => {

@@ -31,7 +31,7 @@ import { formatRecentMessages } from "../src/format";
 const tempDirs: string[] = [];
 
 function makeTempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "tcli-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "teams-cli-test-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -1529,7 +1529,7 @@ describe("Profile directory protection", () => {
 
     const store = new TokenStore(configDir, foreignDir);
     expect(store.isManagedProfile()).toBe(false);
-    expect(() => store.purgeProfile()).toThrow(/not created by tcli/);
+    expect(() => store.purgeProfile()).toThrow(/not created by teams-cli/);
     expect(existsSync(userFile)).toBe(true);
   });
 
@@ -1555,7 +1555,7 @@ describe("Profile directory protection", () => {
     const targetDir = makeTempDir();
     symlinkSync(targetDir, defaultStore.profileDir);
     expect(defaultStore.isManagedProfile()).toBe(false);
-    expect(() => defaultStore.purgeProfile()).toThrow(/not created by tcli/);
+    expect(() => defaultStore.purgeProfile()).toThrow(/not created by teams-cli/);
     expect(existsSync(targetDir)).toBe(true);
   });
 });

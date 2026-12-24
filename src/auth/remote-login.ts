@@ -1,10 +1,10 @@
 /**
- * `tcli auth login --host <ssh-host>`: signs in tcli on another machine, such as a server
+ * `teams auth login --host <ssh-host>`: signs in teams-cli on another machine, such as a server
  * without a screen.
  *
  * This machine opens a browser window with a throwaway profile, so the user starts a new
  * Microsoft session that is separate from the local one. Only that session's persistent
- * Microsoft login cookies travel, on SSH's stdin, to `tcli auth receive-login` on the host.
+ * Microsoft login cookies travel, on SSH's stdin, to `teams auth receive-login` on the host.
  * The host stores them in a staging profile, checks they work, and only then replaces its
  * own session. From there the silent SSO bounce in `session.ts` gets the host its own tokens.
  */
@@ -100,7 +100,7 @@ export async function captureLogin(opts: {
 }): Promise<CdpCookie[]> {
   const graceMs = opts.notPersistentGraceMs ?? NOT_PERSISTENT_GRACE_MS;
   const pollMs = opts.pollMs ?? 1000;
-  const profileDir = mkdtempSync(join(tmpdir(), "tcli-login-"));
+  const profileDir = mkdtempSync(join(tmpdir(), "teams-cli-login-"));
 
   return await withBrowsers(
     opts.launchBrowser ?? launchBrowser,
@@ -213,7 +213,7 @@ const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
  * any shell, and it adds the usual install folders because a command run over SSH often
  * misses the PATH entries that an interactive shell gets.
  */
-export function buildHostCommand(args: string, hostTcli?: string): string {
+export function buildHostCommand(args: string, hostTeams?: string): string {
   const script = [
     'PATH="$PATH:$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/.bun/bin:/home/linuxbrew/.linuxbrew/bin:/opt/homebrew/bin:/usr/local/bin"',
     "export PATH",
@@ -221,7 +221,7 @@ export function buildHostCommand(args: string, hostTcli?: string): string {
     'command -v "$t" >/dev/null 2>&1 || exit 127',
     `exec "$t" --json auth receive-login ${args}`,
   ].join("; ");
-  return `sh -c ${shellQuote(script)} sh ${shellQuote(hostTcli ?? "tcli")}`;
+  return `sh -c ${shellQuote(script)} sh ${shellQuote(hostTeams ?? "teams")}`;
 }
 
 /** Finds the last JSON object printed on a line of its own, past any banner or shell noise. */
@@ -245,44 +245,44 @@ function hostFailure(result: SshResult): { code: string | null; message: string 
   return { code: null, message: result.stderr.trim().slice(-500) || `exit code ${result.code}` };
 }
 
-async function checkHost(ssh: SshRunner, host: string, hostTcli?: string): Promise<void> {
-  const result = await ssh(host, buildHostCommand("--check", hostTcli));
+async function checkHost(ssh: SshRunner, host: string, hostTeams?: string): Promise<void> {
+  const result = await ssh(host, buildHostCommand("--check", hostTeams));
   if (result.code === 0) {
     const protocol = lastJsonLine(result.stdout)?.protocol;
     if (protocol === LOGIN_PROTOCOL) return;
-    throw new Error(`tcli on ${host} and on this machine are incompatible versions. Update both.`);
+    throw new Error(`teams-cli on ${host} and on this machine are incompatible versions. Update both.`);
   }
   if (result.code === 127) {
     throw new Error(
-      hostTcli
-        ? `${hostTcli} was not found on ${host}.`
-        : `tcli was not found on ${host}. Install it there, or pass its path with --host-tcli.`,
+      hostTeams
+        ? `${hostTeams} was not found on ${host}.`
+        : `teams-cli was not found on ${host}. Install it there, or pass its path with --host-teams.`,
     );
   }
   const failure = hostFailure(result);
   if (failure.code === "invalid_arguments") {
-    throw new Error(`tcli on ${host} is too old to be signed in from another machine. Update it there and try again.`);
+    throw new Error(`teams-cli on ${host} is too old to be signed in from another machine. Update it there and try again.`);
   }
   throw new Error(
-    failure.code ? `${host} can't be signed in: ${failure.message}` : `Could not run tcli on ${host}: ${failure.message}`,
+    failure.code ? `${host} can't be signed in: ${failure.message}` : `Could not run teams-cli on ${host}: ${failure.message}`,
   );
 }
 
 export async function loginOnHost(opts: {
   host: string;
-  hostTcli?: string;
+  hostTeams?: string;
   browserPath?: string;
   timeoutMs: number;
   onStatus: (msg: string) => void;
   runSsh?: SshRunner;
   capture?: typeof captureLogin;
 }): Promise<RemoteLoginResult> {
-  const { host, hostTcli } = opts;
+  const { host, hostTeams } = opts;
   const ssh = opts.runSsh ?? runSsh;
 
   // Everything that can fail on the host fails here, before the user signs in.
-  opts.onStatus(`Checking tcli on ${host}...`);
-  await checkHost(ssh, host, hostTcli);
+  opts.onStatus(`Checking teams-cli on ${host}...`);
+  await checkHost(ssh, host, hostTeams);
 
   opts.onStatus('Opening a browser window. Sign in to Microsoft there and answer Yes to "Stay signed in?".');
   const cookies = await (opts.capture ?? captureLogin)({
@@ -290,9 +290,9 @@ export async function loginOnHost(opts: {
     timeoutMs: opts.timeoutMs,
   });
 
-  opts.onStatus(`Signed in. Setting up tcli on ${host}...`);
+  opts.onStatus(`Signed in. Setting up teams-cli on ${host}...`);
   const payload = JSON.stringify({ protocol: LOGIN_PROTOCOL, cookies });
-  const result = await ssh(host, buildHostCommand("", hostTcli), payload);
+  const result = await ssh(host, buildHostCommand("", hostTeams), payload);
   const reply = lastJsonLine(result.stdout);
   if (result.code === 0 && reply?.signed_in === true) {
     return {
@@ -306,7 +306,7 @@ export async function loginOnHost(opts: {
     throw new Error(`${host} was not signed in, and any session it had is unchanged. ${failure.message}`);
   }
   throw new Error(
-    `Lost contact with ${host} before it confirmed the sign-in (${failure.message}). Run \`tcli me\` there to check.`,
+    `Lost contact with ${host} before it confirmed the sign-in (${failure.message}). Run \`teams me\` there to check.`,
   );
 }
 
@@ -321,7 +321,7 @@ export function parseLoginPayload(text: string): { cookies: CdpCookieParam[]; ex
     // reported below
   }
   if (payload?.protocol !== LOGIN_PROTOCOL || !Array.isArray(payload.cookies)) {
-    throw new Error("Expected a sign-in from `tcli auth login --host` on stdin.");
+    throw new Error("Expected a sign-in from `teams auth login --host` on stdin.");
   }
   const received = payload.cookies as (CdpCookie | null)[];
   const valid = received.every(
@@ -346,8 +346,8 @@ export function parseLoginPayload(text: string): { cookies: CdpCookieParam[]; ex
 }
 
 export function receiveLoginCheck(opts: { browserPath?: string } = {}): { protocol: number } {
-  if (process.env.TCLI_ENDPOINT) {
-    throw new Error("tcli there uses the browser in TCLI_ENDPOINT, so it has no session of its own to set up.");
+  if (process.env.TEAMS_CLI_ENDPOINT) {
+    throw new Error("teams-cli there uses the browser in TEAMS_CLI_ENDPOINT, so it has no session of its own to set up.");
   }
   findBrowserBinary(opts.browserPath);
   return { protocol: LOGIN_PROTOCOL };
@@ -396,7 +396,7 @@ export async function receiveLogin(
           try {
             await verify(session);
           } catch (err) {
-            const reason = errorText(err).replace(/\s*Run `tcli auth login`[^.]*\./g, "");
+            const reason = errorText(err).replace(/\s*Run `teams auth login`[^.]*\./g, "");
             throw new Error(`Microsoft or Teams did not accept the sign-in there: ${reason}`);
           }
 

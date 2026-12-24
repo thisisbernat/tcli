@@ -5,7 +5,7 @@ import { Conversation } from "./components/conversation";
 import { ErrorView } from "./components/error-view";
 import { OpenInTeams } from "./components/open-in-teams";
 import { messageLink } from "./lib/links";
-import { listChannels, listChats, searchMessages } from "./lib/tcli";
+import { listChannels, listChats, searchMessages } from "./lib/teams";
 import { oneLine } from "./lib/text";
 import { shortDateTime } from "./lib/time";
 import type { SearchHit } from "./lib/types";

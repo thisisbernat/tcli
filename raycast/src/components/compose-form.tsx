@@ -1,8 +1,8 @@
 import { Action, ActionPanel, Form, Icon, showToast, Toast, useNavigation } from "@raycast/api";
 import { FormValidation, useForm } from "@raycast/utils";
 import { useRef } from "react";
-import { TcliError } from "../lib/errors";
-import { sendMessage } from "../lib/tcli";
+import { TeamsError } from "../lib/errors";
+import { sendMessage } from "../lib/teams";
 import { oneLine } from "../lib/text";
 
 export interface ReplyTarget {
@@ -39,7 +39,7 @@ export function ComposeForm(props: {
         pop();
       } catch (error) {
         toast.style = Toast.Style.Failure;
-        if (error instanceof TcliError && error.code === "timeout") {
+        if (error instanceof TeamsError && error.code === "timeout") {
           toast.title = "No answer from Teams";
           toast.message = "It may have been sent: check the chat before trying again";
         } else {

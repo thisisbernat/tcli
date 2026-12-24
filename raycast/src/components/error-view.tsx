@@ -1,9 +1,9 @@
 import { Action, ActionPanel, Icon, List, openExtensionPreferences, showToast } from "@raycast/api";
 import { showFailureToast } from "@raycast/utils";
-import { TcliError } from "../lib/errors";
-import { startSignIn } from "../lib/tcli";
+import { TeamsError } from "../lib/errors";
+import { startSignIn } from "../lib/teams";
 
-const INSTALL_COMMAND = "brew install thisisbernat/tap/tcli";
+const INSTALL_COMMAND = "brew install thisisbernat/tap/teams-cli";
 
 async function signIn() {
   try {
@@ -18,7 +18,7 @@ async function signIn() {
 }
 
 export function ErrorView({ error, onRetry }: { error: Error; onRetry: () => void }) {
-  const code = error instanceof TcliError ? error.code : "error";
+  const code = error instanceof TeamsError ? error.code : "error";
   const retry = <Action title="Try Again" icon={Icon.ArrowClockwise} onAction={onRetry} />;
 
   if (code === "auth_required") {
@@ -26,7 +26,7 @@ export function ErrorView({ error, onRetry }: { error: Error; onRetry: () => voi
       <List.EmptyView
         icon={Icon.Person}
         title="Sign in to Teams"
-        description="tcli is not signed in, or its session expired. Signing in opens a browser window."
+        description="teams-cli is not signed in, or its session expired. Signing in opens a browser window."
         actions={
           <ActionPanel>
             <Action title="Sign in" icon={Icon.Person} onAction={signIn} />
@@ -40,7 +40,7 @@ export function ErrorView({ error, onRetry }: { error: Error; onRetry: () => voi
     return (
       <List.EmptyView
         icon={Icon.Terminal}
-        title="tcli Not Found"
+        title="teams-cli Not Found"
         description={`${error.message}. Install it with: ${INSTALL_COMMAND}`}
         actions={
           <ActionPanel>

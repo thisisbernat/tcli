@@ -181,7 +181,7 @@ export class SearchClient {
       acc = this.session.store.getAccount();
     }
     if (!acc.userId || !acc.homeTenantId) {
-      throw new Error("Could not determine user id and tenant id for Substrate search. Run `tcli auth login`.");
+      throw new Error("Could not determine user id and tenant id for Substrate search. Run `teams auth login`.");
     }
     return {
       userId: acc.userId,

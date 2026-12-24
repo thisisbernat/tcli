@@ -90,7 +90,7 @@ async function readStdinText(): Promise<string> {
 const program = new Command();
 
 program
-  .name("tcli")
+  .name("teams")
   .description("Microsoft Teams CLI powered by Teams web MSAL tokens")
   .version(pkg.version)
   .option("--json", "Output machine-readable JSON")
@@ -108,11 +108,11 @@ authCmd
   .command("login")
   .description("Sign in to Microsoft Teams via browser and cache MSAL session")
   .option("--timeout <seconds>", "Sign-in timeout in seconds (min 15)", parseIntOption(15), 300)
-  .option("--host <ssh-host>", "Sign in tcli on another machine over SSH, using a browser window on this one", parseSshHost)
-  .option("--host-tcli <path>", "With --host: path to tcli on that machine, if it isn't on its PATH")
+  .option("--host <ssh-host>", "Sign in teams-cli on another machine over SSH, using a browser window on this one", parseSshHost)
+  .option("--host-teams <path>", "With --host: path to teams on that machine, if it isn't on its PATH")
   .action(async function (
     this: Command,
-    cmdOpts: { timeout: number; host?: string; hostTcli?: string },
+    cmdOpts: { timeout: number; host?: string; hostTeams?: string },
   ) {
     const { session, opts } = makeSession(this);
     const timeoutMs = cmdOpts.timeout * 1000;
@@ -122,7 +122,7 @@ authCmd
       }
       const remote = await loginOnHost({
         host: cmdOpts.host,
-        hostTcli: cmdOpts.hostTcli,
+        hostTeams: cmdOpts.hostTeams,
         browserPath: session.browserPath,
         timeoutMs,
         onStatus: (msg) => {
@@ -139,8 +139,8 @@ authCmd
       }
       return;
     }
-    if (cmdOpts.hostTcli) {
-      throw new Error("--host-tcli only works together with --host.");
+    if (cmdOpts.hostTeams) {
+      throw new Error("--host-teams only works together with --host.");
     }
     const result = await session.login({
       timeoutMs,
@@ -174,7 +174,7 @@ authCmd
 // The other machine's half of `auth login --host`, which runs it over SSH.
 authCmd
   .command("receive-login", { hidden: true })
-  .description("Store a Microsoft sign-in sent on stdin by `tcli auth login --host`")
+  .description("Store a Microsoft sign-in sent on stdin by `teams auth login --host`")
   .option("--check", "Only report whether this machine can receive a sign-in")
   .action(async function (this: Command, cmdOpts: { check?: boolean }) {
     const { opts } = makeSession(this);
@@ -227,7 +227,7 @@ authCmd
       console.log(`${style.bold("Region:")}  ${authz.region}${authz.trouterHost ? ` (${authz.trouterHost})` : ""}`);
     }
     if (tokenSummary.length === 0) {
-      console.log(style.dim("No cached access tokens. Run `tcli auth login`."));
+      console.log(style.dim("No cached access tokens. Run `teams auth login`."));
     } else {
       console.log(style.bold("Cached tokens:"));
       for (const t of tokenSummary) {
@@ -698,7 +698,7 @@ program
   .description("Download an inline image, GIF, or sticker from a message")
   .argument("<conversation-id>", "Chat or channel conversation ID")
   .argument("<message-id>", "Message ID containing the image")
-  .argument("<image-id>", "image_id from `tcli read` or `tcli recent`")
+  .argument("<image-id>", "image_id from `teams read` or `teams recent`")
   .option("-o, --output <path>", "Write image bytes to file")
   .option("--thread <root-id>", "Channel thread root message ID")
   .action(async function (
@@ -902,7 +902,7 @@ program
 program
   .command("transcript")
   .description("Fetch the recording transcript of a meeting by its meeting_chat_id")
-  .argument("<meeting-chat-id>", "Meeting chat ID (from `tcli meetings` or `tcli chats`)")
+  .argument("<meeting-chat-id>", "Meeting chat ID (from `teams meetings` or `teams chats`)")
   .action(async function (this: Command, meetingChatId: string) {
     const { session, opts } = makeSession(this);
     const transcript = await new TranscriptsClient(session).getTranscript(meetingChatId);

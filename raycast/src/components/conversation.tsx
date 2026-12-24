@@ -2,7 +2,7 @@ import { Action, ActionPanel, Icon, Keyboard, List } from "@raycast/api";
 import { usePromise } from "@raycast/utils";
 import { useState } from "react";
 import { chatLink, isWebLink, messageLink } from "../lib/links";
-import { readMessages } from "../lib/tcli";
+import { readMessages } from "../lib/teams";
 import { escapeMarkdown, messageMarkdown, messageSummary } from "../lib/text";
 import { shortDateTime } from "../lib/time";
 import { ComposeForm } from "./compose-form";

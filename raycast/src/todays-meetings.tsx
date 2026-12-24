@@ -4,7 +4,7 @@ import { Conversation } from "./components/conversation";
 import { ErrorView } from "./components/error-view";
 import { OpenInTeams } from "./components/open-in-teams";
 import { chatLink, isWebLink } from "./lib/links";
-import { listMeetings } from "./lib/tcli";
+import { listMeetings } from "./lib/teams";
 import { clockTime, groupMeetings, todayWindow } from "./lib/time";
 import type { Meeting } from "./lib/types";
 

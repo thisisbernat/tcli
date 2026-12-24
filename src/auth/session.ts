@@ -104,9 +104,9 @@ export class TeamsSession {
 
   constructor(opts: SessionOptions = {}) {
     this.store = new TokenStore(opts.configDir, opts.profileDir);
-    this.endpoint = opts.endpoint || process.env.TCLI_ENDPOINT || undefined;
-    this.browserPath = opts.browserPath || process.env.TCLI_BROWSER || undefined;
-    this.tenant = opts.tenant || process.env.TCLI_TENANT || undefined;
+    this.endpoint = opts.endpoint || process.env.TEAMS_CLI_ENDPOINT || undefined;
+    this.browserPath = opts.browserPath || process.env.TEAMS_CLI_BROWSER || undefined;
+    this.tenant = opts.tenant || process.env.TEAMS_CLI_TENANT || undefined;
     this.verbose = Boolean(opts.verbose);
     this.browserLauncher = opts.launchBrowser ?? launchBrowser;
     this.loginBounceGraceMs = opts.loginBounceGraceMs ?? DEFAULT_LOGIN_BOUNCE_GRACE_MS;
@@ -114,7 +114,7 @@ export class TeamsSession {
 
   private log(msg: string): void {
     if (this.verbose) {
-      console.error(`[tcli] ${msg}`);
+      console.error(`[teams-cli] ${msg}`);
     }
   }
 
@@ -165,7 +165,7 @@ export class TeamsSession {
       const checkBrowserOpen = () => {
         if (managed?.hasExited()) {
           throw new AuthRequiredError(
-            "Browser window was closed before Microsoft Teams sign-in completed. Run `tcli auth login` to try again.",
+            "Browser window was closed before Microsoft Teams sign-in completed. Run `teams auth login` to try again.",
           );
         }
       };
@@ -190,7 +190,7 @@ export class TeamsSession {
           consecutiveNoPages++;
           if (consecutiveNoPages >= 3) {
             throw new AuthRequiredError(
-              "Browser window was closed before Microsoft Teams sign-in completed. Run `tcli auth login` to try again.",
+              "Browser window was closed before Microsoft Teams sign-in completed. Run `teams auth login` to try again.",
             );
           }
           await Bun.sleep(500);
@@ -254,7 +254,7 @@ export class TeamsSession {
 
       if (!acquired) {
         throw new AuthRequiredError(
-          "Timed out waiting for Microsoft Teams sign-in. Please run `tcli auth login` again.",
+          "Timed out waiting for Microsoft Teams sign-in. Please run `teams auth login` again.",
         );
       }
 
@@ -319,13 +319,13 @@ export class TeamsSession {
 
       if (acquired.needsLogin) {
         throw new AuthRequiredError(
-          `Teams sign-in required (${exact?.refreshError || "session expired"}). Run \`tcli auth login\`.`,
+          `Teams sign-in required (${exact?.refreshError || "session expired"}). Run \`teams auth login\`.`,
         );
       }
       throw new AuthRequiredError(
         `Could not acquire token for ${scope.resource}/${scope.name}` +
           (exact?.refreshError ? ` (${exact.refreshError})` : "") +
-          ". Run `tcli auth login` if your session expired.",
+          ". Run `teams auth login` if your session expired.",
       );
     });
   }
@@ -358,7 +358,7 @@ export class TeamsSession {
 
     if (!endpoint) {
       if (!this.store.hasProfile()) {
-        throw new AuthRequiredError("Not signed in yet. Run `tcli auth login` first.");
+        throw new AuthRequiredError("Not signed in yet. Run `teams auth login` first.");
       }
       this.log("launching headless browser to refresh MSAL tokens...");
       managed = await this.browserLauncher({
@@ -384,7 +384,7 @@ export class TeamsSession {
       while (Date.now() < deadline) {
         if (managed?.hasExited()) {
           throw new AuthRequiredError(
-            "Headless browser exited unexpectedly while refreshing Teams tokens. Run `tcli auth login`.",
+            "Headless browser exited unexpectedly while refreshing Teams tokens. Run `teams auth login`.",
           );
         }
 
@@ -421,7 +421,7 @@ export class TeamsSession {
             }
           }
           throw new AuthRequiredError(
-            "Teams redirected to the Microsoft login page. Run `tcli auth login` to sign in.",
+            "Teams redirected to the Microsoft login page. Run `teams auth login` to sign in.",
           );
         }
 
@@ -484,7 +484,7 @@ export class TeamsSession {
                 pollDelayMs = 1500;
               } else {
                 throw new AuthRequiredError(
-                  `Teams session needs interactive sign-in (${firstWanted?.refreshError || "sign-in required"}). Run \`tcli auth login\`.`,
+                  `Teams session needs interactive sign-in (${firstWanted?.refreshError || "sign-in required"}). Run \`teams auth login\`.`,
                 );
               }
             }
@@ -499,7 +499,7 @@ export class TeamsSession {
       throw new AuthRequiredError(
         "Timed out waiting for Teams MSAL tokens in headless browser" +
           (lastError ? ` (${lastError instanceof Error ? lastError.message : String(lastError)})` : "") +
-          ". Run `tcli auth login`.",
+          ". Run `teams auth login`.",
       );
     } finally {
       if (managed) {

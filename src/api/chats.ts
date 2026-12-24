@@ -1496,6 +1496,6 @@ function decodeRecentCursor(raw: string): RecentCursor {
     }
     return { timeMs: arr[0], messageId: arr[1], conversationId: arr[2], sinceMs: arr[3] };
   } catch {
-    throw new Error("Invalid cursor. Pass the next_cursor value from a previous `tcli recent` call.");
+    throw new Error("Invalid cursor. Pass the next_cursor value from a previous `teams recent` call.");
   }
 }

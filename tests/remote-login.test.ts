@@ -39,7 +39,7 @@ afterEach(() => {
 });
 
 function tempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "tcli-remote-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "teams-cli-remote-test-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -197,7 +197,7 @@ describe("receiveLogin", () => {
         browserPath: process.execPath,
         launchBrowser: fakeBrowser().launch,
         verify: async () => {
-          throw new Error("session expired. Run `tcli auth login` to sign in.");
+          throw new Error("session expired. Run `teams auth login` to sign in.");
         },
       }),
     ).rejects.toThrow(/did not accept the sign-in there: session expired\.$/);
@@ -279,7 +279,7 @@ describe("loginOnHost", () => {
   });
 
   test.each([
-    [failed(127, ""), "tcli was not found on server"],
+    [failed(127, ""), "teams-cli was not found on server"],
     [failed(1, `{"error":"invalid_arguments","message":"unknown command 'receive-login'"}`), "too old"],
     [failed(1, `{"error":"error","message":"No Chromium-based browser found"}`), "No Chromium-based browser found"],
     [failed(255, "ssh: Could not resolve hostname server"), "Could not resolve hostname"],
@@ -304,21 +304,21 @@ describe("host command", () => {
   }
   function install(home: string, dir: string): void {
     mkdirSync(join(home, dir), { recursive: true });
-    writeFileSync(join(home, dir, "tcli"), '#!/bin/sh\necho "$0|$*"\n');
-    chmodSync(join(home, dir, "tcli"), 0o755);
+    writeFileSync(join(home, dir, "teams"), '#!/bin/sh\necho "$0|$*"\n');
+    chmodSync(join(home, dir, "teams"), 0o755);
   }
 
-  test("finds tcli in the usual folders missing from PATH, or at the given path", () => {
+  test("finds teams-cli in the usual folders missing from PATH, or at the given path", () => {
     const home = tempDir();
     install(home, ".local/bin");
     install(home, "it's here");
     expect(runCommand(buildHostCommand("--check"), home).stdout).toBe(
-      `${home}/.local/bin/tcli|--json auth receive-login --check`,
+      `${home}/.local/bin/teams|--json auth receive-login --check`,
     );
-    expect(runCommand(buildHostCommand("", "~/it's here/tcli"), home).stdout).toBe(
-      `${home}/it's here/tcli|--json auth receive-login`,
+    expect(runCommand(buildHostCommand("", "~/it's here/teams"), home).stdout).toBe(
+      `${home}/it's here/teams|--json auth receive-login`,
     );
-    expect(runCommand(buildHostCommand("", "/nowhere/tcli"), home).code).toBe(127);
+    expect(runCommand(buildHostCommand("", "/nowhere/teams"), home).code).toBe(127);
   });
 
   test("a host that ssh would read as an option is refused", () => {
@@ -331,22 +331,22 @@ describe("auth login --host CLI", () => {
   const cli = resolve(import.meta.dir, "../src/cli.ts");
   const run = (args: string[], env: Record<string, string> = {}, stdin = "") => {
     const proc = Bun.spawnSync([process.execPath, cli, "--json", "auth", ...args], {
-      env: { ...process.env, TCLI_CONFIG_DIR: tempDir(), ...env },
+      env: { ...process.env, TEAMS_CLI_CONFIG_DIR: tempDir(), ...env },
       stdin: Buffer.from(stdin),
     });
     return { code: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
   };
 
   test("runs the check on the host through ssh and relays its answer", () => {
-    // Stands in for ssh: runs the command it is given here, where tcli is this checkout.
+    // Stands in for ssh: runs the command it is given here, where teams-cli is this checkout.
     const home = tempDir();
     const bin = join(home, ".local/bin");
     mkdirSync(bin, { recursive: true });
     writeFileSync(join(bin, "ssh"), `#!/bin/sh\nfor last; do :; done\nHOME='${home}' exec sh -c "$last"\n`, { mode: 0o755 });
-    writeFileSync(join(bin, "tcli"), `#!/bin/sh\nexec '${process.execPath}' '${cli}' "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, "teams"), `#!/bin/sh\nexec '${process.execPath}' '${cli}' "$@"\n`, { mode: 0o755 });
     const result = run(["login", "--host", "server"], {
       PATH: `${bin}:/usr/bin:/bin`,
-      TCLI_BROWSER: "/nowhere/browser",
+      TEAMS_CLI_BROWSER: "/nowhere/browser",
     });
     expect(result.code).toBe(1);
     expect(JSON.parse(result.stderr).message).toBe(
@@ -356,9 +356,9 @@ describe("auth login --host CLI", () => {
 
   test("refuses options that don't apply, and hides the host's half", () => {
     expect(run(["login", "--host", "h", "--tenant", "t"]).stderr).toContain("can't be combined");
-    expect(run(["login", "--host-tcli", "/x"]).stderr).toContain("only works together with --host");
+    expect(run(["login", "--host-teams", "/x"]).stderr).toContain("only works together with --host");
     expect(run(["--help"]).stdout).not.toContain("receive-login");
-    const bad = run(["receive-login"], { TCLI_BROWSER: process.execPath }, SECRET);
+    const bad = run(["receive-login"], { TEAMS_CLI_BROWSER: process.execPath }, SECRET);
     expect(bad.code).toBe(1);
     expect(bad.stdout + bad.stderr).not.toContain(SECRET);
   });

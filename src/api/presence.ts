@@ -122,7 +122,7 @@ export class PresenceClient {
       throw new Error("Nothing to set: pass a state, a --message, or both");
     }
     if (opts.message !== undefined && !message) {
-      throw new Error("Status message is empty. Use `tcli presence clear message` to remove it.");
+      throw new Error("Status message is empty. Use `teams presence clear message` to remove it.");
     }
     if (opts.expiresAt && opts.expiresAt.getTime() <= Date.now()) {
       throw new Error("--expires must be in the future");

@@ -3,20 +3,20 @@ import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parseTcliError, TcliError } from "./errors";
+import { parseTeamsError, TeamsError } from "./errors";
 import type { Channel, Chat, Meeting, Message, Presence, SearchHit } from "./types";
 
-// Long enough for tcli to renew expired tokens in its headless browser first.
+// Long enough for teams-cli to renew expired tokens in its headless browser first.
 const TIMEOUT_MS = 90_000;
 
-function tcliPath(): string {
-  const configured = getPreferenceValues<{ tcliPath?: string }>().tcliPath?.trim();
+function teamsPath(): string {
+  const configured = getPreferenceValues<{ teamsPath?: string }>().teamsPath?.trim();
   const candidates = configured
     ? [configured.replace(/^~(?=\/)/, homedir())]
-    : ["/opt/homebrew/bin/tcli", "/usr/local/bin/tcli", join(homedir(), ".local/bin/tcli")];
+    : ["/opt/homebrew/bin/teams", "/usr/local/bin/teams", join(homedir(), ".local/bin/teams")];
   const found = candidates.find((path) => existsSync(path));
   if (!found) {
-    throw new TcliError("not_installed", `tcli was not found at ${candidates.join(", ")}`);
+    throw new TeamsError("not_installed", `teams-cli was not found at ${candidates.join(", ")}`);
   }
   return found;
 }
@@ -25,7 +25,7 @@ async function run<T>(
   args: string[],
   opts: { input?: string; signal?: AbortSignal } = {},
 ): Promise<T> {
-  const path = tcliPath();
+  const path = teamsPath();
   return new Promise<T>((resolve, reject) => {
     const child = execFile(
       path,
@@ -34,26 +34,26 @@ async function run<T>(
       (error, stdout, stderr) => {
         if (error) {
           if (error.name === "AbortError") reject(error);
-          else if (error.killed) reject(new TcliError("timeout", "Teams took too long to answer"));
-          else reject(parseTcliError(stderr || error.message));
+          else if (error.killed) reject(new TeamsError("timeout", "Teams took too long to answer"));
+          else reject(parseTeamsError(stderr || error.message));
           return;
         }
         try {
           resolve(JSON.parse(stdout) as T);
         } catch {
-          reject(new TcliError("error", "tcli returned something that is not JSON"));
+          reject(new TeamsError("error", "teams-cli returned something that is not JSON"));
         }
       },
     );
-    // Always close stdin. EPIPE only means tcli exited first, and its exit is reported above.
+    // Always close stdin. EPIPE only means teams-cli exited first, and its exit is reported above.
     child.stdin?.on("error", () => {});
     child.stdin?.end(opts.input ?? "");
   });
 }
 
-/** Opens tcli's sign-in window. Detached, so it outlives this Raycast command. */
+/** Opens teams-cli's sign-in window. Detached, so it outlives this Raycast command. */
 export function startSignIn(): void {
-  const child = spawn(tcliPath(), ["auth", "login"], { detached: true, stdio: "ignore" });
+  const child = spawn(teamsPath(), ["auth", "login"], { detached: true, stdio: "ignore" });
   child.on("error", () => {});
   child.unref();
 }

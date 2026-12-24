@@ -17,7 +17,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-export const PROFILE_MARKER_FILENAME = ".tcli-managed-profile";
+export const PROFILE_MARKER_FILENAME = ".teams-cli-managed-profile";
 
 export interface CachedToken {
   token: string;
@@ -75,10 +75,10 @@ export function decodeJwtClaims(token: string): JwtClaims | null {
 
 export function resolveConfigDir(override?: string): string {
   if (override) return override;
-  if (process.env.TCLI_CONFIG_DIR) return process.env.TCLI_CONFIG_DIR;
+  if (process.env.TEAMS_CLI_CONFIG_DIR) return process.env.TEAMS_CLI_CONFIG_DIR;
   const xdg = process.env.XDG_CONFIG_HOME;
-  if (xdg) return join(xdg, "tcli");
-  return join(homedir(), ".config", "tcli");
+  if (xdg) return join(xdg, "teams-cli");
+  return join(homedir(), ".config", "teams-cli");
 }
 
 export interface FileLockOptions {
@@ -217,7 +217,7 @@ export function prepareProfileDir(profileDir: string, treatAsManaged = false): b
     }
     if (!existsSync(markerPath)) {
       try {
-        writeFileSync(markerPath, "tcli-managed-browser-profile\n", { mode: 0o600 });
+        writeFileSync(markerPath, "teams-cli-managed-browser-profile\n", { mode: 0o600 });
       } catch {
         // ignore
       }
@@ -407,7 +407,7 @@ export class TokenStore {
     }
     if (!this.isManagedProfile()) {
       throw new Error(
-        `Refusing to delete browser profile directory "${this.profileDir}" because it was not created by tcli. ` +
+        `Refusing to delete browser profile directory "${this.profileDir}" because it was not created by teams-cli. ` +
           "Pass --keep-profile to only clear cached tokens, or remove the directory manually.",
       );
     }

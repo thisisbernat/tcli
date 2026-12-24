@@ -57,7 +57,7 @@ const HEADLESS_EXTRA_FLAGS = [
 ];
 
 export function findBrowserBinary(override?: string): string {
-  const explicit = override || process.env.TCLI_BROWSER;
+  const explicit = override || process.env.TEAMS_CLI_BROWSER;
   if (explicit) {
     if (existsSync(explicit)) return explicit;
     const found = Bun.which(explicit);

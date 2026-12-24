@@ -1,5 +1,5 @@
 /**
- * The parts of tcli's `--json` output this extension reads.
+ * The parts of teams-cli's `--json` output this extension reads.
  * `tests/raycast.test.ts` in the repo root checks them against the CLI's own types.
  */
 

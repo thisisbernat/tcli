@@ -82,22 +82,22 @@ jobs:
           BUN_TARGET: ${{ matrix.bun_target }}
         run: |
           mkdir -p release-stage
-          bun build src/cli.ts --compile --target="${BUN_TARGET}" --outfile release-stage/tcli
-          chmod +x release-stage/tcli
+          bun build src/cli.ts --compile --target="${BUN_TARGET}" --outfile release-stage/teams
+          chmod +x release-stage/teams
 
       - name: Ad-hoc sign macOS binary
         if: matrix.codesign
         shell: bash
         run: |
-          codesign --force --sign - release-stage/tcli
-          codesign -v release-stage/tcli
+          codesign --force --sign - release-stage/teams
+          codesign -v release-stage/teams
 
       - name: Smoke test binary
         if: matrix.run_smoke
         shell: bash
         run: |
-          ./release-stage/tcli --version
-          ./release-stage/tcli --help >/dev/null
+          ./release-stage/teams --version
+          ./release-stage/teams --help >/dev/null
 
       - name: Package tarball
         id: pkg
@@ -106,8 +106,8 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
-          ARCHIVE="tcli-${TAG}-${TARGET}.tar.gz"
-          tar -czf "${ARCHIVE}" -C release-stage tcli
+          ARCHIVE="teams-cli-${TAG}-${TARGET}.tar.gz"
+          tar -czf "${ARCHIVE}" -C release-stage teams
           echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -153,7 +153,7 @@ jobs:
         shell: bash
         working-directory: artifacts
         run: |
-          sha256sum tcli-*.tar.gz | sort -k2 > checksums.txt
+          sha256sum teams-cli-*.tar.gz | sort -k2 > checksums.txt
           cat checksums.txt
 
       - name: Create or update GitHub Release
@@ -163,9 +163,9 @@ jobs:
         shell: bash
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" artifacts/tcli-*.tar.gz artifacts/checksums.txt --clobber
+            gh release upload "${TAG}" artifacts/teams-cli-*.tar.gz artifacts/checksums.txt --clobber
           else
-            gh release create "${TAG}" artifacts/tcli-*.tar.gz artifacts/checksums.txt \
+            gh release create "${TAG}" artifacts/teams-cli-*.tar.gz artifacts/checksums.txt \
               --title "${TAG}" \
               --generate-notes
           fi
@@ -186,12 +186,12 @@ jobs:
           fi
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/thisisbernat/homebrew-tap.git" tap-repo
           mkdir -p tap-repo/Formula
-          bun run scripts/render-formula.ts "${TAG}" artifacts/checksums.txt > tap-repo/Formula/tcli.rb
+          bun run scripts/render-formula.ts "${TAG}" artifacts/checksums.txt > tap-repo/Formula/teams-cli.rb
           cd tap-repo
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/tcli.rb
+          git add Formula/teams-cli.rb
           if ! git diff --cached --quiet; then
-            git commit -m "tcli ${TAG#v}"
+            git commit -m "teams-cli ${TAG#v}"
             git push origin main
           fi

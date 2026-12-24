@@ -18,7 +18,7 @@ for (const line of readFileSync(checksumsPath, "utf8").split(/\r?\n/)) {
 }
 
 function shaFor(target: string): string {
-  const filename = `tcli-${tag}-${target}.tar.gz`;
+  const filename = `teams-cli-${tag}-${target}.tar.gz`;
   const sha = checksums.get(filename);
   if (!sha) {
     throw new Error(`Missing checksum for ${filename} in ${checksumsPath}`);
@@ -26,44 +26,44 @@ function shaFor(target: string): string {
   return sha;
 }
 
-const baseUrl = `https://github.com/thisisbernat/tcli/releases/download/${tag}`;
+const baseUrl = `https://github.com/thisisbernat/teams-cli/releases/download/${tag}`;
 
-const formula = `class Tcli < Formula
+const formula = `class TeamsCli < Formula
   desc "Microsoft Teams CLI using Teams web MSAL tokens"
-  homepage "https://github.com/thisisbernat/tcli"
+  homepage "https://github.com/thisisbernat/teams-cli"
   version "${version}"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "${baseUrl}/tcli-${tag}-darwin-arm64.tar.gz"
+      url "${baseUrl}/teams-cli-${tag}-darwin-arm64.tar.gz"
       sha256 "${shaFor("darwin-arm64")}"
     end
 
     on_intel do
-      url "${baseUrl}/tcli-${tag}-darwin-x64.tar.gz"
+      url "${baseUrl}/teams-cli-${tag}-darwin-x64.tar.gz"
       sha256 "${shaFor("darwin-x64")}"
     end
   end
 
   on_linux do
     on_arm do
-      url "${baseUrl}/tcli-${tag}-linux-arm64.tar.gz"
+      url "${baseUrl}/teams-cli-${tag}-linux-arm64.tar.gz"
       sha256 "${shaFor("linux-arm64")}"
     end
 
     on_intel do
-      url "${baseUrl}/tcli-${tag}-linux-x64.tar.gz"
+      url "${baseUrl}/teams-cli-${tag}-linux-x64.tar.gz"
       sha256 "${shaFor("linux-x64")}"
     end
   end
 
   def install
-    bin.install "tcli"
+    bin.install "teams"
   end
 
   test do
-    assert_match version.to_s, shell_output("#{bin}/tcli --version")
+    assert_match version.to_s, shell_output("#{bin}/teams --version")
   end
 end
 `;

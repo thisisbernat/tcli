@@ -148,7 +148,7 @@ export function buildMsalAcquireExpression(params: {
 
   const plain = entries.length;
   if (sealed.length) {
-    const memo = (window.__tcliUnsealed = window.__tcliUnsealed || new Map());
+    const memo = (window.__teamsCliUnsealed = window.__teamsCliUnsealed || new Map());
     for (const [key, entry] of await unsealEntries(sealed, memo)) {
       take(key, entry);
       opened++;
@@ -175,7 +175,7 @@ export function buildMsalAcquireExpression(params: {
 
   const signInReason = teamsSignInReason(activeHome);
 
-  const cache = (window.__tcliTokens = window.__tcliTokens || {});
+  const cache = (window.__teamsCliTokens = window.__teamsCliTokens || {});
 
   const acquireOne = async (resource, scope) => {
     const base = resource.replace(/\\/+$/, '');

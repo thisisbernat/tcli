@@ -69,7 +69,7 @@ describe("CLI argument validation and exit codes", () => {
   test("--help and --version exit 0", () => {
     const help = runCli(["--help"]);
     expect(help.exitCode).toBe(0);
-    expect(help.stdout).toContain("Usage: tcli");
+    expect(help.stdout).toContain("Usage: teams");
 
     const ver = runCli(["--version"]);
     expect(ver.exitCode).toBe(0);
@@ -127,13 +127,13 @@ describe("CLI argument validation and exit codes", () => {
     expect(conflict.exitCode).not.toBe(0);
     expect(conflict.stderr).toContain("Cannot pass both");
 
-    const dir = mkdtempSync(join(tmpdir(), "tcli-foreign-profile-"));
+    const dir = mkdtempSync(join(tmpdir(), "teams-cli-foreign-profile-"));
     const sentinel = join(dir, "Preferences");
     writeFileSync(sentinel, "keep-me", "utf8");
     try {
       const res = runCli(["--profile", dir, "auth", "logout"]);
       expect(res.exitCode).not.toBe(0);
-      expect(res.stderr).toContain("not created by tcli");
+      expect(res.stderr).toContain("not created by teams-cli");
       expect(existsSync(sentinel)).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });

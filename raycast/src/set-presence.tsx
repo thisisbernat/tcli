@@ -12,7 +12,7 @@ import {
 } from "@raycast/api";
 import { FormValidation, showFailureToast, useCachedPromise, useForm } from "@raycast/utils";
 import { ErrorView } from "./components/error-view";
-import { clearPresence, getPresence, setPresence } from "./lib/tcli";
+import { clearPresence, getPresence, setPresence } from "./lib/teams";
 import { EXPIRY_OPTIONS, expiresArg, shortDateTime } from "./lib/time";
 import type { Presence } from "./lib/types";
 

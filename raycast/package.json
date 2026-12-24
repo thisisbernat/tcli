@@ -1,8 +1,8 @@
 {
   "$schema": "https://www.raycast.com/schemas/extension.json",
   "name": "tcli",
-  "title": "Teams (tcli)",
-  "description": "Microsoft Teams presence, chats, message search and meetings through the tcli command line tool",
+  "title": "Teams",
+  "description": "Microsoft Teams presence, chats, message search and meetings through the teams command line tool",
   "icon": "icon.png",
   "author": "thisisbernat",
   "platforms": ["macOS"],
@@ -44,12 +44,12 @@
   ],
   "preferences": [
     {
-      "name": "tcliPath",
-      "title": "tcli Path",
-      "description": "Full path to the tcli binary. Leave empty to look in the Homebrew folders and ~/.local/bin.",
+      "name": "teamsPath",
+      "title": "teams Path",
+      "description": "Full path to the teams binary. Leave empty to look in the Homebrew folders and ~/.local/bin.",
       "type": "textfield",
       "required": false,
-      "placeholder": "/opt/homebrew/bin/tcli"
+      "placeholder": "/opt/homebrew/bin/teams"
     }
   ],
   "scripts": {
